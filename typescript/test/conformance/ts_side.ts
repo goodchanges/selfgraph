@@ -4806,8 +4806,8 @@ async function sourcesCheckQuotes(graph: SelfGraph): Promise<object> {
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
  * @return (Promise<object>): the dry run and erase counts, the sources left, the shared relation's count, the created
- * entity's count, the values the evidence keeps, what the shared facts keep, the errors, and the erase of a source
- * that superseded a capped relation with that relation's versions after it.
+ * entity's count, the values the evidence keeps, what the shared facts keep, the errors, and how erasing a rival
+ * affects a capped relation with and without current support.
  */
 async function sourcesErase(graph: SelfGraph): Promise<object> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_erase` });
@@ -4848,17 +4848,37 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
     schema: SUPERSEDE_SCHEMA,
     contradiction: "supersede",
   });
-  const moved = { ...works, to_entity: "company:bo" };
-  await capped.insert.facts(
-    { entities: people.slice(0, 2), relations: [works] },
-    { source_id: "hr", event_time: "2020-01-01" },
-  );
-  await capped.insert.facts(
-    { entities: [ann, people[2]!], relations: [moved] },
-    { source_id: "bad", event_time: "2022-01-01" },
-  );
+  const move = { entities: [ann, people[2]!], relations: [{ ...works, to_entity: "company:bo" }] };
+  const first = { ...works, to_entity: "company:prior" };
+  const jobs = {
+    entities: [...people.slice(0, 2), { type: "Company", name: "Prior" }],
+    relations: [{ ...first, event_time: "2015-01-01" }, works],
+  };
+  await capped.insert.facts(jobs, { source_id: "hr", event_time: "2020-01-01" });
+  await capped.insert.facts(move, { source_id: "bad", event_time: "2022-01-01" });
   const undone = await capped.sources.erase("bad");
   const history = await capped.relations.versions(ids.relationId(works.from_entity, works.type, works.to_entity));
+  await capped.insert.facts(move, { source_id: "later", event_time: "2023-01-01" });
+  await capped.sources.retire("hr", { at: "2024-01-01" });
+  const erased = await capped.sources.erase("later");
+  const withdrawn = (await capped.relations.versions(history[0]!.id))[0]!;
+  await capped.insert.facts(move, { source_id: "backdated", event_time: "2017-01-01" });
+  await capped.sources.erase("backdated");
+  const earlier = (await capped.relations.versions(ids.relationId(first.from_entity, first.type, first.to_entity)))[0]!;
+  const chain = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_erase_chain`,
+    schema: SUPERSEDE_SCHEMA,
+    contradiction: "supersede",
+  });
+  const old = {
+    entities: [ann, { type: "Company", name: "Old" }],
+    relations: [{ ...works, to_entity: "company:old" }],
+  };
+  await chain.insert.facts(old, { source_id: "old", event_time: "2010-01-01" });
+  await chain.insert.facts(move, { source_id: "hr", event_time: "2018-01-01" });
+  await chain.insert.facts(jobs, { source_id: "crm", event_time: "2020-01-01" });
+  await chain.sources.retire("crm", { at: "2024-01-01" });
+  const restored = await chain.sources.erase("hr");
   return {
     plan: counts(plan),
     done: [...counts(done), done.deleted_relation_versions],
@@ -4873,6 +4893,23 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
       undone.erased,
       undone.restored_relations,
       history.map((v) => [v.revision, v.is_current, v.event_time ? jsonIso(v.event_time) : null]),
+    ],
+    withdrawn: [
+      erased.restored_relations,
+      (await capped.relations.list()).items.map((r) => r.to_entity),
+      (await capped.relations.list({ as_of: "2023-06-01" })).items.map((r) => r.to_entity),
+      withdrawn.invalidated_by,
+      withdrawn.invalidated_at ? jsonIso(withdrawn.invalidated_at) : null,
+      earlier.invalidated_by,
+      earlier.invalidated_at ? jsonIso(earlier.invalidated_at) : null,
+    ],
+    restored: [
+      restored.restored_relations,
+      (await chain.relations.list()).items.map((r) => [
+        r.to_entity,
+        r.event_time ? jsonIso(r.event_time) : null,
+        r.source_count,
+      ]),
     ],
   };
 }
