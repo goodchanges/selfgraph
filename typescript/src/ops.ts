@@ -144,7 +144,7 @@ export const NO_DELETES: Readonly<DeleteResult> = Object.freeze({
 });
 
 const RESERVED_LABELS = new Set(LABELS.map(lower));
-const SCHEDULE_MONTH = /^m[0-9]{6}$/;
+export const SCHEDULE_MONTH = /^m[0-9]{6}$/;
 const SCHEDULE_BUCKET = 32;
 const TYPE_CHAR = new RegExp(`[${ALNUM_CLASS} _.-]`, "u");
 export const ENTITY_UPDATE_FIELDS = keysOf<UpdateEntityFields>({
@@ -2376,6 +2376,10 @@ export async function upsertEntities(
     const rows = byType.get(props.type as string) ?? [];
     rows.push([eid, props]);
     byType.set(props.type as string, rows);
+  }
+  if (runner.upsertTypedNodes) {
+    await runner.upsertTypedNodes(ns, L_ENTITY, byType);
+    byType.clear();
   }
   for (const [etype, rows] of byType) {
     if (runner.upsertNewNodes && rows.every(([eid]) => !stored.has(eid)))
