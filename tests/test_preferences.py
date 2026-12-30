@@ -567,6 +567,96 @@ def test_replays_write_no_preference_revisions_or_warnings_and_merges_keep_both_
     assert {p.id for p in editor} == {chosen.id, refused.id}
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_one_insert_keeps_both_dated_stances_in_input_order(reverse):
+    g = new_graph()
+    seed(g)
+    run(g.preferences.create("person:soham", "database", "company:hydradb"))
+    pref = {"subject_entity": "person:soham", "key": "database", "value_entity": "company:neo4j"}
+    liked = {**pref, "stance": "preference", "event_time": "2020-01-01"}
+    avoided = {**pref, "key": "Database", "stance": "disinterest", "event_time": "2024-06-01"}
+    batch = [avoided, liked] if reverse else [liked, avoided]
+    result = run(g.insert.facts({"preferences": batch}))
+    assert [p.stance for p in result.preferences] == [p["stance"] for p in batch]
+    assert [w.code for w in result.warnings] == ["preference_superseded"]
+    old, new = reversed(result.preferences) if reverse else result.preferences
+    assert new.is_current and not old.is_current
+    assert old.invalidated_by == new.id and old.invalidated_at == new.event_time
+    history = run(g.preferences.versions(old.id))
+    assert len(history) == 1 and not history[0].is_current
+    assert history[0].invalidated_by == new.id and history[0].invalidated_at == new.event_time
+    for at, visible, hidden in (("2021-01-01", old, new), ("2025-01-01", new, old)):
+        assert run(g.preferences.get(visible.id, as_of=at)) is not None
+        assert run(g.preferences.get(hidden.id, as_of=at)) is None
+    replay = run(g.insert.facts({"preferences": batch}))
+    assert replay.warnings == [] and [p.revision for p in replay.preferences] == [1, 1]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("date, stored", [("2024-06-01", False), ("2099-01-01", False), ("2022-01-01", True)])
+def test_one_insert_settles_an_undated_stance_using_its_stored_time_or_now(reverse, date, stored):
+    g = new_graph()
+    seed(g)
+    pref = {"subject_entity": "person:soham", "key": "database", "value_entity": "company:neo4j"}
+    if stored:
+        run(g.insert.facts({"preferences": [{**pref, "event_time": "2020-01-01"}]}))
+    avoided = {**pref, "stance": "disinterest", "event_time": date}
+    batch = [avoided, pref] if reverse else [pref, avoided]
+    result = run(g.insert.facts({"preferences": batch}))
+    assert [w.code for w in result.warnings] == ["preference_superseded"]
+    assert [p.stance for p in run(g.preferences.list("person:soham")).items] == [
+        "disinterest" if stored else "preference"
+    ]
+    if stored or date == "2099-01-01":
+        avoided_id = result.preferences[0 if reverse else 1].id
+        assert run(g.preferences.get(avoided_id, as_of=date)) is not None
+    else:
+        assert [p.stance for p in result.preferences if p.is_current] == ["preference"]
+    replay = run(g.insert.facts({"preferences": batch}))
+    assert replay.warnings == [] and [p.revision for p in replay.preferences] == [1, 1]
+
+
+def test_one_insert_breaks_only_folded_time_ties_by_last_position():
+    g = new_graph()
+    seed(g)
+    pref = {"subject_entity": "person:soham", "value_entity": "company:neo4j"}
+    avoided = {**pref, "stance": "disinterest"}
+    dated = {**avoided, "event_time": "2024-06-01"}
+    for key, batch, default, expected in (
+        ("same", [{**pref, "event_time": dated["event_time"]}, dated], None, ["disinterest"]),
+        ("default", [pref, dated], "2024-05-31T20:00:00-04:00", ["disinterest"]),
+        ("none", [pref, avoided], None, ["disinterest"]),
+        ("last", [pref, avoided, pref], None, ["preference"]),
+        ("folded", [{**pref, "event_time": "2020-01-01"}, dated, pref], None, ["disinterest"]),
+    ):
+        facts = {"preferences": [{**p, "key": key} for p in batch]}
+        result = run(g.insert.facts(facts, event_time=default))
+        assert [p.stance for p in run(g.preferences.list("person:soham", key=key)).items] == expected
+        assert [w.code for w in result.warnings] == (["preference_superseded"] if key == "folded" else [])
+        if key != "folded":
+            assert [p.stance for p in result.preferences] == expected
+        replay = run(g.insert.facts(facts, event_time=default))
+        assert replay.warnings == [] and all(p.revision == 1 for p in replay.preferences)
+
+
+def test_one_insert_replacing_a_source_keeps_the_older_stance_for_delete():
+    g = new_graph()
+    seed(g)
+    pref = {"subject_entity": "person:soham", "key": "database", "value_entity": "company:neo4j"}
+    liked = {**pref, "event_time": "2020-01-01"}
+    avoided = {**pref, "stance": "disinterest", "event_time": "2024-06-01"}
+    old = run(g.insert.text("old", source_id="note", facts={"preferences": [liked]})).preferences[0]
+    replace = partial(
+        g.insert.text, "new", source_id="note", replace_source=True, facts={"preferences": [avoided, liked]}
+    )
+    result = run(replace())
+    assert [p.stance for p in result.preferences if p.is_current] == ["disinterest"]
+    assert run(replace()).warnings == []
+    assert all(len(run(g.preferences.versions(p.id))) == 1 for p in result.preferences)
+    run(g.preferences.delete(result.preferences[0].id))
+    assert [p.id for p in run(g.preferences.list("person:soham")).items] == [old.id]
+
+
 def test_an_older_opposite_stance_arriving_late_is_written_as_history_and_keeps_the_newer_one_current():
     g = new_graph()
     seed(g)

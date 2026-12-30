@@ -25,6 +25,16 @@ function suite(spec: StoreSpec) {
   };
   const currentIds = async (g: SelfGraph) => (await g.preferences.list("person:soham")).items.map((p) => p.id);
 
+  const pref = { subject_entity: "person:soham", key: "database", value_entity: "company:neo4j" };
+  const liked = { ...pref, stance: "preference" as const, event_time: "2020-01-01" };
+  const avoided = { ...pref, stance: "disinterest" as const, event_time: "2024-06-01" };
+
+  const mixed = [
+    { date: "2024-06-01", stored: false },
+    { date: "2099-01-01", stored: false },
+    { date: "2022-01-01", stored: true },
+  ].flatMap((row) => [false, true].map((reverse) => ({ ...row, reverse })));
+
   it("supersedes a preference with its opposite stance and reasserts it when created again", async () => {
     const g = open();
     await seed(g);
@@ -380,6 +390,92 @@ function suite(spec: StoreSpec) {
     expect(new Set((await editor()).map((p) => p.stance))).toEqual(new Set(["preference", "disinterest"]));
     await g.entities.unmerge(merged.merges[0]!.id);
     expect(new Set((await editor()).map((p) => p.id))).toEqual(new Set([chosen.id, refused.id]));
+  });
+
+  it.each([false, true])("one insert keeps both dated stances in input order, reversed %s", async (reverse) => {
+    const g = open();
+    await seed(g);
+    await g.preferences.create("person:soham", "database", "company:hydradb");
+    const other = { ...avoided, key: "Database" };
+    const preferences = reverse ? [other, liked] : [liked, other];
+    const result = await g.insert.facts({ preferences });
+    expect(result.preferences.map((p) => p.stance)).toEqual(preferences.map((p) => p.stance));
+    expect(codes(result)).toEqual(["preference_superseded"]);
+    const old = result.preferences[reverse ? 1 : 0]!;
+    const current = result.preferences[reverse ? 0 : 1]!;
+    expect(current.is_current).toBe(true);
+    expect(old).toMatchObject({ is_current: false, invalidated_by: current.id, invalidated_at: current.event_time });
+    expect(await g.preferences.versions(old.id)).toMatchObject([
+      { is_current: false, invalidated_by: current.id, invalidated_at: current.event_time },
+    ]);
+    for (const [as_of, visible, hidden] of [
+      ["2021-01-01", old, current],
+      ["2025-01-01", current, old],
+    ] as const) {
+      expect(await g.preferences.get(visible.id, { as_of })).not.toBeNull();
+      expect(await g.preferences.get(hidden.id, { as_of })).toBeNull();
+    }
+    const replay = await g.insert.facts({ preferences });
+    expect(replay.warnings).toEqual([]);
+    expect(replay.preferences.map((p) => p.revision)).toEqual([1, 1]);
+  });
+
+  it.each(mixed)("one insert settles an undated stance with %j", async ({ date, stored, reverse }) => {
+    const g = open();
+    await seed(g);
+    if (stored) await g.insert.facts({ preferences: [liked] });
+    const dated = { ...avoided, event_time: date };
+    const preferences = reverse ? [dated, pref] : [pref, dated];
+    const result = await g.insert.facts({ preferences });
+    expect(codes(result)).toEqual(["preference_superseded"]);
+    expect((await g.preferences.list("person:soham")).items.map((p) => p.stance)).toEqual([
+      stored ? "disinterest" : "preference",
+    ]);
+    if (stored || date === "2099-01-01") {
+      const avoidedId = result.preferences[reverse ? 0 : 1]!.id;
+      expect(await g.preferences.get(avoidedId, { as_of: date })).not.toBeNull();
+    } else {
+      expect(result.preferences.filter((p) => p.is_current).map((p) => p.stance)).toEqual(["preference"]);
+    }
+    const replay = await g.insert.facts({ preferences });
+    expect(replay.warnings).toEqual([]);
+    expect(replay.preferences.map((p) => p.revision)).toEqual([1, 1]);
+  });
+
+  it("one insert breaks only folded time ties by last position", async () => {
+    const g = open();
+    await seed(g);
+    const undated = { ...pref, stance: "disinterest" as const };
+    for (const [key, batch, event_time, expected] of [
+      ["same", [{ ...pref, event_time: avoided.event_time }, avoided], undefined, "disinterest"],
+      ["default", [pref, avoided], "2024-05-31T20:00:00-04:00", "disinterest"],
+      ["none", [pref, undated], undefined, "disinterest"],
+      ["last", [pref, undated, pref], undefined, "preference"],
+      ["folded", [liked, avoided, pref], undefined, "disinterest"],
+    ] as const) {
+      const preferences = batch.map((p) => ({ ...p, key }));
+      const result = await g.insert.facts({ preferences }, { event_time });
+      expect((await g.preferences.list("person:soham", { key })).items.map((p) => p.stance)).toEqual([expected]);
+      expect(codes(result)).toEqual(key === "folded" ? ["preference_superseded"] : []);
+      if (key !== "folded") expect(result.preferences.map((p) => p.stance)).toEqual([expected]);
+      const replay = await g.insert.facts({ preferences }, { event_time });
+      expect(replay.warnings).toEqual([]);
+      expect(replay.preferences.every((p) => p.revision === 1)).toBe(true);
+    }
+  });
+
+  it("one insert replacing a source keeps the older stance for delete", async () => {
+    const g = open();
+    await seed(g);
+    const old = await g.insert.text("old", { source_id: "note", facts: { preferences: [liked] } });
+    const replace = () =>
+      g.insert.text("new", { source_id: "note", replace_source: true, facts: { preferences: [avoided, liked] } });
+    const result = await replace();
+    expect(result.preferences.filter((p) => p.is_current).map((p) => p.stance)).toEqual(["disinterest"]);
+    expect((await replace()).warnings).toEqual([]);
+    for (const p of result.preferences) expect(await g.preferences.versions(p.id)).toHaveLength(1);
+    await g.preferences.delete(result.preferences[0]!.id);
+    expect(await currentIds(g)).toEqual([old.preferences[0]!.id]);
   });
 
   it("writes an older opposite stance that arrives late as history and keeps the newer one current", async () => {

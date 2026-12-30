@@ -10595,9 +10595,10 @@ async function nextPreference(
  *
  * Later properties overwrite earlier ones and keep their null values so a stored key is still removed, and a later
  * strength, about_entity, or event time replaces an earlier one only when it is given. A repeated id writes at most
- * one new revision, and replaying the same inputs writes none. With settle, an input whose stance differs from the
- * last one given for its subject, key, and value is not written and is left out of the result, and a preference that
- * becomes current settles with its opposite stance by effective time (see settlePreference). They are read and written
+ * one new revision, and replaying the same inputs writes none. With settle, opposite stances for the same subject,
+ * key, and value rank by effective time even in one insert (see settlePreference). When the folded times match or
+ * both are absent, only the last stance listed is written and returned. Otherwise the earlier-listed stance is
+ * written first so the other can settle against it. They are read and written
  * in batches, except that one with a current opposite stance is written on its own, so a write cut off between the two
  * leaves at most one such pair.
  *
@@ -10607,7 +10608,7 @@ async function nextPreference(
  * @param defaultEventTime (Date | null): the fallback event time.
  * @param createdAt (Date): the timestamp.
  * @param warnings (InsertWarning[] | null): receives the stance and value warnings.
- * @param settle (boolean): retire the opposite stance, warn on other values, and drop inputs a later opposite stance overrides; merges and unmerges turn it off.
+ * @param settle (boolean): settle opposite stances, break time ties by input order, and warn on other values. Merges and unmerges turn it off.
  * @param returned (ReadonlySet<string>): the ids the source states again after its current text dropped them, which come back even when unchanged (see returnedTargets).
  * @param sourceId (string | null): the source that states them, or null without one.
  * @return (Preference[]): each written input's stored version, in input order, still retired when the write left a retired one unchanged.
@@ -10631,7 +10632,7 @@ export async function upsertPreferences(
   for (const pref of prefs) {
     const pid = pref.id || ids.preferenceId(pref.subject_entity, pref.stance, pref.key, pref.value_entity);
     order.push(pid);
-    last.set(valueKey(pref), pref.stance);
+    last.set(valueKey(pref), pid);
     const first = folded.get(pid);
     if (first === undefined) {
       folded.set(pid, pref);
@@ -10645,7 +10646,55 @@ export async function upsertPreferences(
       about_entity: pref.about_entity ?? first.about_entity,
     });
   }
-  const kept = new Map([...folded].filter(([, pref]) => !settle || last.get(valueKey(pref)) === pref.stance));
+  const earlier = new Map<string, ParsedPreferenceInput>();
+  const kept = new Map<string, ParsedPreferenceInput>();
+  for (const [pid, pref] of folded) {
+    const final = folded.get(last.get(valueKey(pref))!)!;
+    if (!settle || pref.stance === final.stance) kept.set(pid, pref);
+    else if (toIso(pref.event_time ?? defaultEventTime) !== toIso(final.event_time ?? defaultEventTime))
+      earlier.set(pid, pref);
+  }
+
+  const write = (batch: ReadonlyMap<string, ParsedPreferenceInput>) =>
+    writePreferenceBatch(runner, ns, batch, defaultEventTime, createdAt, warnings, settle, returned, sourceId);
+  if (earlier.size) await write(earlier);
+  const stored = await write(kept);
+  if (earlier.size) {
+    const versions = await relationVersions(runner, ns, [...earlier.keys()], "preference");
+    for (const [pid, edges] of versions) stored.set(pid, preferenceOf(newestEdge(edges)!));
+    if (warnings?.length) {
+      const checked = await recheckValueChanges(runner, ns, [...stored.values()], warnings);
+      warnings.splice(0, warnings.length, ...checked);
+    }
+  }
+  return order.filter((pid) => stored.has(pid)).map((pid) => stored.get(pid)!);
+}
+
+/**
+ * Write one batch of folded preferences, settling against stances already in the graph.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param kept (ReadonlyMap<string, ParsedPreferenceInput>): folded inputs by id.
+ * @param defaultEventTime (Date | null): the fallback event time.
+ * @param createdAt (Date): the timestamp.
+ * @param warnings (InsertWarning[] | null): receives the stance and value warnings.
+ * @param settle (boolean): whether to settle stances and warn on other values.
+ * @param returned (ReadonlySet<string>): ids the source states again.
+ * @param sourceId (string | null): source stating the inputs.
+ * @return (Map<string, Preference>): stored versions by id.
+ */
+async function writePreferenceBatch(
+  runner: Runner,
+  ns: string,
+  kept: ReadonlyMap<string, ParsedPreferenceInput>,
+  defaultEventTime: Date | null,
+  createdAt: Date,
+  warnings: InsertWarning[] | null,
+  settle: boolean,
+  returned: ReadonlySet<string>,
+  sourceId: string | null,
+): Promise<Map<string, Preference>> {
   const given = [...kept.values()];
   const refs = given.flatMap((p) => [p.value_entity, p.about_entity]).filter((eid) => eid != null);
   const known = await existing(runner, ns, L_ENTITY, refs);
@@ -10723,7 +10772,7 @@ export async function upsertPreferences(
     );
     await runner.createEdges(ns, L_PROFILE, L_ENTITY, [...retired, ...rows]);
   }
-  return order.filter((pid) => stored.has(pid)).map((pid) => stored.get(pid)!);
+  return stored;
 }
 
 export interface CreatePreferenceArgs {
