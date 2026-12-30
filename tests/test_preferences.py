@@ -14,7 +14,7 @@ from helpers import (
     store_calls,
 )
 
-from selfgraph import ConflictError, NotFoundError, StoreError, TransientError, ValidationError, preference_id
+from selfgraph import ConflictError, NotFoundError, StoreError, TransientError, ValidationError, _ops, preference_id
 from selfgraph.stores.hydradb import _MAX_WRITE_BYTES
 
 
@@ -637,6 +637,86 @@ def test_one_insert_breaks_only_folded_time_ties_by_last_position():
             assert [p.stance for p in result.preferences] == expected
         replay = run(g.insert.facts(facts, event_time=default))
         assert replay.warnings == [] and all(p.revision == 1 for p in replay.preferences)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "liked, avoided, shown",
+    [
+        (2010, 2014, {2012: "preference", 2016: "disinterest"}),
+        (2020, 2014, {2014: "disinterest", 2016: "preference", 2021: "preference"}),
+        (2020, 2017, {2016: "preference", 2018: "disinterest", 2021: "preference"}),
+    ],
+)
+def test_one_insert_ranks_a_stored_stance_by_the_time_it_moves_to(reverse, liked, avoided, shown):
+    g = new_graph()
+    seed(g)
+    pref = {"subject_entity": "person:soham", "key": "database", "value_entity": "company:neo4j"}
+    run(g.insert.facts({"preferences": [{**pref, "event_time": "2015-01-01"}]}))
+    batch = [
+        {**pref, "event_time": f"{liked}-01-01"},
+        {**pref, "stance": "disinterest", "event_time": f"{avoided}-01-01"},
+    ]
+    facts = {"preferences": batch[::-1] if reverse else batch}
+    result = run(g.insert.facts(facts))
+    current = [p for p in result.preferences if p.is_current]
+    assert [p.stance for p in current] == ["preference" if liked > avoided else "disinterest"]
+    assert run(g.preferences.list("person:soham")).items == [as_read(p) for p in current]
+    for year, stance in shown.items():
+        at = f"{year}-06-01"
+        assert [p.stance for p in result.preferences if run(g.preferences.get(p.id, as_of=at))] == [stance]
+    replay = run(g.insert.facts(facts))
+    assert replay.warnings == []
+    assert [p.revision for p in replay.preferences] == [p.revision for p in result.preferences]
+
+
+def test_one_insert_gives_a_tie_to_the_last_stance_when_it_moves_a_stored_one_back():
+    g = new_graph()
+    seed(g)
+    pref = {"subject_entity": "person:soham", "value_entity": "company:neo4j"}
+    for key, reverse in (("listed", False), ("reversed", True)):
+        run(g.insert.facts({"preferences": [{**pref, "key": key, "event_time": "2015-01-01"}]}))
+        batch = [{**pref, "key": key, "stance": s, "event_time": "2014-01-01"} for s in ("preference", "disinterest")]
+        facts = {"preferences": batch[::-1] if reverse else batch}
+        last = run(g.insert.facts(facts)).preferences[-1]
+        assert last.is_current and last.stance == facts["preferences"][-1]["stance"]
+        assert run(g.preferences.list("person:soham", key=key)).items == [as_read(last)]
+        assert run(g.insert.facts(facts)).warnings == []
+
+
+def test_one_insert_rechecks_value_warnings_with_one_look_and_the_same_reads_for_any_number(monkeypatch):
+    reads = []
+    for size in (8, 24):
+        g = fresh_graph("prefs_recheck")
+        tools = [{"type": "Tool", "name": f"T{i}"} for i in range(size + 1)]
+        run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, *tools]}))
+        slots = [{"subject_entity": "person:ann", "key": f"k{i}"} for i in range(size)]
+        run(g.insert.facts({"preferences": [{**slot, "value_entity": f"tool:t{size}"} for slot in slots]}))
+        batch = [
+            {**slot, "value_entity": f"tool:t{i}", "stance": stance, "event_time": at}
+            for i, slot in enumerate(slots)
+            for stance, at in (("disinterest", "2020-01-01"), ("preference", "2024-01-01"))
+        ]
+        found = []
+
+        async def insert(g=g, batch=batch, found=found):
+            found.extend((await g.insert.facts({"preferences": batch})).warnings)
+
+        reads.append([name for name, _ in store_calls(g, monkeypatch, insert)].count("match_edges"))
+        codes = [w.code for w in found]
+        assert codes.count("preference_superseded") == codes.count("preference_value_changed") == size
+    assert reads[0] == reads[1] > 0
+    looks = []
+
+    class Looked:
+        @property
+        def id(self):
+            looks.append(1)
+            return "preference:seen"
+
+    superseded = [w for w in found if w.code == "preference_superseded"]
+    assert run(_ops.recheck_value_changes(g.store, g.namespace, [Looked()], superseded)) == superseded
+    assert len(looks) == 1
 
 
 def test_one_insert_replacing_a_source_keeps_the_older_stance_for_delete():

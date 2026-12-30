@@ -5958,11 +5958,17 @@ async function sourceRestoreBoundaries(graph: SelfGraph): Promise<unknown[]> {
  */
 async function batchedStances(graph: SelfGraph): Promise<unknown[]> {
   const out: unknown[] = [];
-  for (const key of ["forward", "reverse"]) {
+  for (const [key, start] of [
+    ["forward", null],
+    ["reverse", null],
+    ["moved_forward", "2025-01-01"],
+    ["moved_reverse", "2025-01-01"],
+  ] as const) {
     const pref = { subject_entity: "person:robert", key, value_entity: "tool:c" };
+    if (start !== null) await graph.insert.facts({ preferences: [{ ...pref, event_time: start }] });
     const liked = { ...pref, event_time: "2020-01-01" };
     const avoided = { ...pref, stance: "disinterest" as const, event_time: "2024-06-01" };
-    const preferences = key === "forward" ? [liked, avoided] : [avoided, liked];
+    const preferences = key.endsWith("forward") ? [liked, avoided] : [avoided, liked];
     const result = await graph.insert.facts({ preferences });
     out.push(
       result.preferences.map((p) => [

@@ -4817,11 +4817,18 @@ async def batched_stances(graph):
     @return (list): the returned versions, retirements, and warning codes.
     """
     out = []
-    for key in ("forward", "reverse"):
+    for key, start in (
+        ("forward", None),
+        ("reverse", None),
+        ("moved_forward", "2025-01-01"),
+        ("moved_reverse", "2025-01-01"),
+    ):
         pref = {"subject_entity": "person:robert", "key": key, "value_entity": "tool:c"}
+        if start is not None:
+            await graph.insert.facts({"preferences": [{**pref, "event_time": start}]})
         liked = {**pref, "event_time": "2020-01-01"}
         avoided = {**pref, "stance": "disinterest", "event_time": "2024-06-01"}
-        batch = [liked, avoided] if key == "forward" else [avoided, liked]
+        batch = [liked, avoided] if key.endswith("forward") else [avoided, liked]
         result = await graph.insert.facts({"preferences": batch})
         out.append(
             [[p.id, p.revision, p.is_current, p.invalidated_by, json_iso(p.invalidated_at)] for p in result.preferences]

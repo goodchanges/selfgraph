@@ -1,6 +1,14 @@
 import { expect, it, vi } from "vitest";
 
-import { ConflictError, preferenceId, type SelfGraph, ValidationError } from "../src/index.js";
+import {
+  ConflictError,
+  type InsertWarning,
+  type Preference,
+  preferenceId,
+  type SelfGraph,
+  ValidationError,
+} from "../src/index.js";
+import { recheckValueChanges } from "../src/ops.js";
 import { forEachStore, freshGraphs, type StoreSpec, storeCalls } from "./helpers.js";
 
 const codes = (pref: { warnings: { code: string }[] }) => pref.warnings.map((w) => w.code);
@@ -33,6 +41,12 @@ function suite(spec: StoreSpec) {
     { date: "2024-06-01", stored: false },
     { date: "2099-01-01", stored: false },
     { date: "2022-01-01", stored: true },
+  ].flatMap((row) => [false, true].map((reverse) => ({ ...row, reverse })));
+
+  const moves = [
+    { liked: 2010, avoided: 2014, shown: { 2012: "preference", 2016: "disinterest" } },
+    { liked: 2020, avoided: 2014, shown: { 2014: "disinterest", 2016: "preference", 2021: "preference" } },
+    { liked: 2020, avoided: 2017, shown: { 2016: "preference", 2018: "disinterest", 2021: "preference" } },
   ].flatMap((row) => [false, true].map((reverse) => ({ ...row, reverse })));
 
   it("supersedes a preference with its opposite stance and reasserts it when created again", async () => {
@@ -462,6 +476,78 @@ function suite(spec: StoreSpec) {
       expect(replay.warnings).toEqual([]);
       expect(replay.preferences.every((p) => p.revision === 1)).toBe(true);
     }
+  });
+
+  it.each(moves)("one insert ranks a stored stance by the time it moves to, %j", async (move) => {
+    const g = open();
+    await seed(g);
+    await g.insert.facts({ preferences: [{ ...pref, event_time: "2015-01-01" }] });
+    const batch = [
+      { ...liked, event_time: `${move.liked}-01-01` },
+      { ...avoided, event_time: `${move.avoided}-01-01` },
+    ];
+    const preferences = move.reverse ? batch.reverse() : batch;
+    const result = await g.insert.facts({ preferences });
+    const current = result.preferences.filter((p) => p.is_current);
+    expect(current.map((p) => p.stance)).toEqual([move.liked > move.avoided ? "preference" : "disinterest"]);
+    expect(await currentIds(g)).toEqual(current.map((p) => p.id));
+    for (const [year, stance] of Object.entries(move.shown)) {
+      const seen = [];
+      for (const p of result.preferences)
+        if (await g.preferences.get(p.id, { as_of: `${year}-06-01` })) seen.push(p.stance);
+      expect(seen).toEqual([stance]);
+    }
+    const replay = await g.insert.facts({ preferences });
+    expect(replay.warnings).toEqual([]);
+    expect(replay.preferences.map((p) => p.revision)).toEqual(result.preferences.map((p) => p.revision));
+  });
+
+  it("one insert gives a tie to the last stance when it moves a stored one back", async () => {
+    const g = open();
+    await seed(g);
+    for (const [key, reverse] of [
+      ["listed", false],
+      ["reversed", true],
+    ] as const) {
+      await g.insert.facts({ preferences: [{ ...pref, key, event_time: "2015-01-01" }] });
+      const batch = [liked, avoided].map((p) => ({ ...p, key, event_time: "2014-01-01" }));
+      const preferences = reverse ? batch.reverse() : batch;
+      const last = (await g.insert.facts({ preferences })).preferences.at(-1)!;
+      expect(last).toMatchObject({ is_current: true, stance: preferences.at(-1)!.stance });
+      const listed = (await g.preferences.list("person:soham", { key })).items;
+      expect(listed.map((p) => [p.id, p.revision])).toEqual([[last.id, last.revision]]);
+      expect((await g.insert.facts({ preferences })).warnings).toEqual([]);
+    }
+  });
+
+  it("one insert rechecks value warnings with one look and the same reads for any number", async () => {
+    const reads: number[] = [];
+    let found: InsertWarning[] = [];
+    let g = open();
+    for (const size of [8, 24]) {
+      g = open();
+      const tools = Array.from({ length: size + 1 }, (_, i) => ({ type: "Tool", name: `T${i}` }));
+      await g.insert.facts({ entities: [{ type: "Person", name: "Ann" }, ...tools] });
+      const slots = Array.from({ length: size }, (_, i) => ({ subject_entity: "person:ann", key: `k${i}` }));
+      await g.insert.facts({ preferences: slots.map((slot) => ({ ...slot, value_entity: `tool:t${size}` })) });
+      const preferences = slots.flatMap((slot, i) => [
+        { ...slot, value_entity: `tool:t${i}`, stance: "disinterest" as const, event_time: "2020-01-01" },
+        { ...slot, value_entity: `tool:t${i}`, stance: "preference" as const, event_time: "2024-01-01" },
+      ]);
+      const calls = await storeCalls(g, async () => {
+        found = (await g.insert.facts({ preferences })).warnings;
+      });
+      reads.push(calls.filter(([name]) => name === "matchEdges").length);
+      for (const code of ["preference_superseded", "preference_value_changed"])
+        expect(found.filter((w) => w.code === code)).toHaveLength(size);
+    }
+    expect(reads[0]).toBeGreaterThan(0);
+    expect(reads[0]).toBe(reads[1]);
+    const look = vi.fn(() => "preference:seen");
+    const seen = Object.defineProperty({}, "id", { get: look }) as Preference;
+    const superseded = found.filter((w) => w.code === "preference_superseded");
+    expect(await recheckValueChanges(g.store, "ns", [seen], superseded)).toEqual(superseded);
+    expect(look).toHaveBeenCalledTimes(1);
   });
 
   it("one insert replacing a source keeps the older stance for delete", async () => {
