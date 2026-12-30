@@ -758,9 +758,12 @@ def test_deleting_a_rival_preserves_the_withdrawal_boundary(case):
     _check_withdrawn_job("delete", "retire", case)
 
 
-def test_deleting_a_rival_distinguishes_withdrawal_from_other_support_and_displacement():
+def test_deleting_a_rival_distinguishes_withdrawal_from_other_support_and_displacement(monkeypatch):
     for case in ("shared", "manual", "bare", "earlier", "later"):
         _check_withdrawn_job("delete", "retire", case)
+    for remove in ("delete", "erase"):
+        with monkeypatch.context() as clock:
+            _check_withdrawn_job(remove, "retire", "ended", clock)
 
 
 @pytest.mark.parametrize("remove", ["delete", "erase"])
@@ -848,11 +851,61 @@ def test_deleting_a_rival_restores_a_fact_after_the_last_displacer_withdrew(remo
             assert (a.invalidated_by, a.invalidated_at) == (c.id, datetime(2019, 1, 1, tzinfo=timezone.utc))
 
 
+@pytest.mark.parametrize("remove", ["delete", "erase"])
+@pytest.mark.parametrize("withdrawn", [("hooli", "umbrella"), ("umbrella", "hooli")])
+def test_deleting_a_rival_restores_every_fact_with_room_under_max_count(remove, withdrawn):
+    cap = {"types": ["Person"], "max_count": 2}
+    schema = {**WORKS_AT_SPEC, "relations": [{"type": "WORKS_AT", "from": cap}]}
+    jobs = {"globex": 2016, "initech": 2011, "acme": 2021, "umbrella": 2020, "hooli": 2015}
+
+    def build(with_rival):
+        g = fresh_graph("rival-room", schema=schema, contradiction="supersede")
+        for name, year in jobs.items():
+            if name != "acme" or with_rival:
+                people = [PEOPLE[0], {"type": "Company", "name": name.title()}]
+                facts = {"entities": people, "relations": [{**WORKS, "to_entity": f"company:{name}"}]}
+                run(g.insert.facts(facts, source_id=name, event_time=f"{year}-01-01"))
+        for name, year in zip(withdrawn, (2023, 2024), strict=True):
+            run(g.sources.retire(name, at=f"{year}-01-01"))
+        return g
+
+    def current(g):
+        return sorted((r.to_entity, r.source_count) for r in run(g.relations.list()).items)
+
+    expected, g = build(False), build(True)
+    before = current(g)
+    done = run(g.sources.erase("acme")) if remove == "erase" else run(g.relations.delete(relation_id(**WORKS)))
+    assert current(expected) == [("company:globex", 1), ("company:initech", 1)]
+    assert current(g) == current(expected)
+    assert done.restored_relations == len(set(current(g)) - set(before))
+    if withdrawn[-1] == "umbrella":
+        initech = run(g.relations.get(relation_id(**{**WORKS, "to_entity": "company:initech"})))
+        assert initech.event_time == utc(2024)
+
+
+@pytest.mark.parametrize("remove", ["delete", "erase"])
+@pytest.mark.parametrize("texts", [("Ann one", "Ann two"), ("Ann two", "Ann one")])
+def test_deleting_a_rival_ends_a_fact_with_its_last_backfilled_version(remove, texts):
+    g = fresh_graph("rival-backfill", schema=WORKS_AT_SPEC, contradiction="supersede")
+    run(g.insert.facts({"entities": PEOPLE}))
+    globex = {**WORKS, "to_entity": "company:globex"}
+    stated = {"relations": [{**globex, "event_time": "2020-01-01"}]}
+    run(g.insert.text(texts[0], source_id="crm", facts=stated, event_time="2020-01-01"))
+    run(g.insert.facts({"relations": [WORKS]}, source_id="hr", event_time="2021-01-01"))
+    gone = {"source_id": "crm", "replace_source": True}
+    last = run(g.insert.text("Ann left", facts={"entities": PEOPLE[:1]}, event_time="2024-01-01", **gone))
+    run(g.insert.text(texts[1], facts=stated, event_time="2022-01-01", **gone))
+    run(g.sources.erase("hr") if remove == "erase" else g.relations.delete(relation_id(**WORKS)))
+    ended = run(g.relations.versions(relation_id(**globex)))[0]
+    assert (ended.invalidated_by, ended.invalidated_at) == (last.source_version, utc(2024))
+
+
 def test_deleting_a_rival_without_replacement_history():
     _check_withdrawn_job("delete", "retire", "legacy")
 
 
-def _check_withdrawn_job(remove, withdraw, case):
+def _check_withdrawn_job(remove, withdraw, case, clock=None):
+    soon = datetime.now(timezone.utc) + timedelta(hours=1)
     cap = {"types": ["Person"], "max_count": 2 if case == "two" else 1}
     schema = {**WORKS_AT_SPEC, "relations": [{"type": "WORKS_AT", "to" if case == "to" else "from": cap}]}
     people = [*PEOPLE, {"type": "Company", "name": "Initech"}, {"type": "Company", "name": "Umbrella"}]
@@ -874,7 +927,11 @@ def _check_withdrawn_job(remove, withdraw, case):
             run(g.relations.create(**first, event_time="2020-01-01", evidence=evidence))
         else:
             facts = {"relations": [first]}
+            if case == "ended":
+                run(g.relations.create(**first, event_time="2020-01-01"))
             run(g.insert.text("Ann at Globex", source_id="crm", facts=facts, event_time="2020-01-01"))
+            if case == "ended":
+                run(g.relations.end(relation_id(**first), at=soon))
             if case in ("shared", "last"):
                 run(g.insert.facts(facts, source_id="other", event_time="2020-01-01"))
         if with_rival:
@@ -898,6 +955,8 @@ def _check_withdrawn_job(remove, withdraw, case):
         return sorted(r.id for r in run(graph.relations.list(as_of=at)).items)
 
     g, expected = build(True), build(False)
+    if case == "ended":
+        clock.setattr(_ops, "now", lambda: soon + timedelta(hours=1))
     if case == "legacy":
         version = run(g.sources.get("crm")).versions[0].id
         props = run(g.store.get_node(g.namespace, "SourceVersion", version))
@@ -920,7 +979,7 @@ def _check_withdrawn_job(remove, withdraw, case):
         done = run(g.relations.delete(rid))
     wanted = current(expected)
     assert current(g) == wanted, case
-    assert done.restored_relations == len(set(wanted) - set(before)), case
+    assert done.restored_relations == len(set(wanted) - set(before)) + (case == "ended"), case
     for year in (2019, 2021, 2023, 2024, 2025, 2026):
         at = f"{year}-07-01"
         assert current(g, at) == current(expected, at), (case, at)

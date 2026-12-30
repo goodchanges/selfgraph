@@ -3716,6 +3716,19 @@ async def sources_erase(graph):
     await chain.insert.facts(jobs, source_id="crm", event_time="2020-01-01")
     await chain.sources.retire("crm", at="2024-01-01")
     restored = await chain.sources.erase("hr")
+    roomy = SelfGraph(
+        store=graph.store,
+        namespace=f"{graph.namespace}_erase_roomy",
+        schema={"relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 2}}]},
+        contradiction="supersede",
+    )
+    for name, year in (("Bo", 2016), ("Old", 2011), ("Acme", 2021), ("Prior", 2020), ("New", 2015)):
+        job = {**works, "to_entity": f"company:{name.lower()}"}
+        held = {"entities": [ann, {"type": "Company", "name": name}], "relations": [job]}
+        await roomy.insert.facts(held, source_id=name, event_time=f"{year}-01-01")
+    await roomy.sources.retire("New", at="2023-01-01")
+    await roomy.sources.retire("Prior", at="2024-01-01")
+    refilled = await roomy.sources.erase("Acme")
     stance = {"subject_entity": "person:ann", "key": "job", "value_entity": "company:acme"}
     for source, held, start in (("old", "disinterest", "2010-01-01"), ("new", "preference", "2015-01-01")):
         stated = {**stance, "stance": held, "event_time": start}
@@ -3754,6 +3767,10 @@ async def sources_erase(graph):
         "restored": [
             restored.restored_relations,
             [[r.to_entity, json_iso(r.event_time), r.source_count] for r in (await chain.relations.list()).items],
+        ],
+        "refilled": [
+            refilled.restored_relations,
+            sorted([r.to_entity, json_iso(r.event_time), r.source_count] for r in (await roomy.relations.list()).items),
         ],
     }
 

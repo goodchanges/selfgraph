@@ -4987,6 +4987,19 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
   await chain.insert.facts(jobs, { source_id: "crm", event_time: "2020-01-01" });
   await chain.sources.retire("crm", { at: "2024-01-01" });
   const restored = await chain.sources.erase("hr");
+  const roomy = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_erase_roomy`,
+    schema: { relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 2 } }] },
+    contradiction: "supersede",
+  });
+  for (const [name, year] of Object.entries({ Bo: 2016, Old: 2011, Acme: 2021, Prior: 2020, New: 2015 })) {
+    const job = { ...works, to_entity: `company:${name.toLowerCase()}` };
+    const held = { entities: [ann, { type: "Company", name }], relations: [job] };
+    await roomy.insert.facts(held, { source_id: name, event_time: `${year}-01-01` });
+  }
+  await roomy.sources.retire("New", { at: "2023-01-01" });
+  await roomy.sources.retire("Prior", { at: "2024-01-01" });
+  const refilled = await roomy.sources.erase("Acme");
   const stance = { subject_entity: "person:ann", key: "job", value_entity: "company:acme" };
   for (const [source_id, held, event_time] of [
     ["old", "disinterest", "2010-01-01"],
@@ -5035,6 +5048,12 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
         r.event_time ? jsonIso(r.event_time) : null,
         r.source_count,
       ]),
+    ],
+    refilled: [
+      refilled.restored_relations,
+      (await roomy.relations.list()).items
+        .map((r) => [r.to_entity, r.event_time ? jsonIso(r.event_time) : null, r.source_count] as const)
+        .sort((x, y) => comparePy(x[0], y[0])),
     ],
   };
 }

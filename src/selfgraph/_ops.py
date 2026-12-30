@@ -4494,14 +4494,18 @@ class Contradictions:
                 return valid[limit - 1], t
         return None
 
-    def check_withdrawals(self, ids: Collection[str], ended: dict[str, tuple[str, datetime]]) -> list[str]:
-        """Keep an earlier displacement even when the rival was itself withdrawn.
+    def check_withdrawals(
+        self, ids: Collection[str], stated: Collection[str], ended: dict[str, tuple[str, datetime]]
+    ) -> list[str]:
+        """Keep an earlier displacement even when the rival was itself withdrawn, and find which withdrawals freed a
+        slot: one that ended a candidate or its rival, or that kept a stated candidate below max_count newer ones.
 
-        @param ids (Collection[str]): the withdrawn candidates after a deletion.
+        @param ids (Collection[str]): the candidates no longer stated after a deletion.
+        @param stated (Collection[str]): the candidates still stated.
         @param ended (dict[str, tuple[str, datetime]]): their pending ends, shortened in place.
-        @return (list[str]): candidates or displacing rivals whose withdrawal freed a slot.
+        @return (list[str]): the relations whose withdrawal freed a slot.
         """
-        withdrawn: set[str] = set()
+        withdrawn = set(ids)
         rivals: dict[tuple[str, str, str], dict[str, tuple]] = {}
         for versions in self._versions.values():
             rel = max(versions, key=lambda v: v.revision)
@@ -4509,15 +4513,22 @@ class Contradictions:
                 withdrawn.add(rel.id)
                 for key, _ in _cap_slots(self._caps, rel.type, rel.from_entity, rel.to_entity):
                     rivals.setdefault(key, {})[rel.id] = (*self.rank(rel, restored=True), 0)
+        newest = {rid: self._versions[rid][-1] for rid in [*ids, *stated] if rid in ended}
+        slots = {rid: _cap_slots(self._caps, rel.type, rel.from_entity, rel.to_entity) for rid, rel in newest.items()}
+        facts = {
+            key: {**self._past.get(key, {}), **self._groups.get(key, {}), **rivals.get(key, {})}
+            for found in slots.values()
+            for key, _ in found
+        }
         freed = []
-        for rid in ids:
-            rel = self._versions[rid][-1]
-            for key, limit in _cap_slots(self._caps, rel.type, rel.from_entity, rel.to_entity):
+        windows: dict[str, list[tuple[datetime, datetime | None]]] = {}
+        gone = [rid for rid in ids if rid in ended]
+        for rid in sorted(gone, key=lambda rid: (self.rank(newest[rid], restored=True), rid), reverse=True):
+            for key, limit in slots[rid]:
                 if key not in rivals:
                     continue
-                facts = {**self._past.get(key, {}), **self._groups.get(key, {}), **rivals[key]}
-                newer = self._newer(facts, rid)
-                windows = {other: self._fact_windows(other, ended) for _, other in newer}
+                newer = self._newer(facts[key], rid)
+                windows.update((o, self._fact_windows(o, ended)) for _, o in newer if o not in windows)
                 displaced = self._overlap_before(newer, limit, rid, windows, ended[rid][1])
                 if displaced is not None:
                     ended[rid] = displaced
@@ -4526,6 +4537,16 @@ class Contradictions:
                 freed.append(rid)
             elif by not in ended and by in withdrawn:
                 freed.append(by)
+        for rid in stated:
+            above: list[str] = []
+            for key, limit in slots.get(rid, ()):
+                group = self._groups.get(key, {})
+                newer = [o for _, o in self._newer(facts[key], rid)]
+                if sum(o not in withdrawn and (o in slots or o in group) for o in newer) >= limit:
+                    break
+                above += newer
+            else:
+                freed += [o for o in above if o in withdrawn and (o not in ended or _by_source(ended[o][0]))]
         return _dedup_list(freed)
 
     def _shared_displacement(
@@ -5026,22 +5047,23 @@ async def _apply_withdrawals(
     if not withdrawn:
         return []
     rows = await _nodes_where(runner, ns, L_EVIDENCE, "target_id", withdrawn)
+    by_hand = [row for row in rows if is_hand(row)]
+    rows = [row for row in rows if not is_hand(row) and row["source_id"] != erasing]
     versions = await _evidence_versions(runner, ns, rows)
-    latest: dict[str, tuple[datetime, dict]] = {}
+    latest: dict[str, tuple[datetime, datetime, str]] = {}
     for row in rows:
-        if row["source_id"] == erasing:
-            continue
         rid = row["target_id"]
         version = versions[row["source_version"]]
         history = _stored_json(version, "replacements_json", [], list)
-        known = _parse_iso(history[-1]["known_at"] if history else version["replaced_at"])
-        if rid not in latest or known > latest[rid][0]:
-            latest[rid] = known, version
-    for rid, (_, version) in latest.items():
         when = _parse_iso(version["replaced_at"])
+        known = _parse_iso(history[-1]["known_at"]) if history else when
+        latest[rid] = max(latest.get(rid, (_NEVER, _NEVER, "")), (known, when, version["replaced_by"]))
+    for rid, (_, when, by) in latest.items():
+        if any(row["target_id"] == rid and hand_stands(row, when) for row in by_hand):
+            continue
         if rid not in ended or when < ended[rid][1]:
-            ended[rid] = version["replaced_by"], when
-    return tracker.check_withdrawals(latest.keys(), ended)
+            ended[rid] = by, when
+    return tracker.check_withdrawals(withdrawn, [rid for rid in ids if rid in stated], ended)
 
 
 async def resettle_endpoints(

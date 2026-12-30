@@ -4683,14 +4683,16 @@ export class Contradictions {
   }
 
   /**
-   * Keep an earlier displacement even when the rival was itself withdrawn.
+   * Keep an earlier displacement even when the rival was itself withdrawn, and find which withdrawals freed a slot: one
+   * that ended a candidate or its rival, or that kept a stated candidate below max_count newer ones.
    *
-   * @param ids (Iterable<string>): the withdrawn candidates after a deletion.
+   * @param ids (readonly string[]): the candidates no longer stated after a deletion.
+   * @param stated (readonly string[]): the candidates still stated.
    * @param ended (Map<string, [string, Date]>): their pending ends, shortened in place.
-   * @return (string[]): candidates or displacing rivals whose withdrawal freed a slot.
+   * @return (string[]): the relations whose withdrawal freed a slot.
    */
-  checkWithdrawals(ids: Iterable<string>, ended: Map<string, [string, Date]>): string[] {
-    const withdrawn = new Set<string>();
+  checkWithdrawals(ids: readonly string[], stated: readonly string[], ended: Map<string, [string, Date]>): string[] {
+    const withdrawn = new Set(ids);
     const rivals = new Map<string, Map<string, Rank>>();
     for (const versions of this.versions.values()) {
       const rel = versions.reduce((a, b) => (a.revision > b.revision ? a : b));
@@ -4701,22 +4703,48 @@ export class Contradictions {
         rivals.set(key, (rivals.get(key) ?? new Map<string, Rank>()).set(rel.id, [...this.rank(rel, true), 0]));
       }
     }
-    const freed = new Set<string>();
-    for (const rid of ids) {
+    const slots = new Map<string, Array<[string, number]>>();
+    const ranks = new Map<string, Rank>();
+    const facts = new Map<string, Map<string, Rank>>();
+    for (const rid of [...ids, ...stated]) {
+      if (!ended.has(rid)) continue;
       const rel = this.versions.get(rid)!.at(-1)!;
-      for (const [slot, limit] of capSlots(this.caps, rel.type, rel.from_entity, rel.to_entity)) {
-        const key = JSON.stringify(slot);
-        const past = rivals.get(key);
-        if (!past) continue;
-        const facts = new Map([...(this.past.get(key) ?? []), ...(this.groups.get(key) ?? []), ...past]);
-        const newer = this.newer(facts, rid);
-        const windows = new Map(newer.map(([, other]) => [other, this.factWindows(other, ended)]));
+      const found = capSlots(this.caps, rel.type, rel.from_entity, rel.to_entity);
+      slots.set(
+        rid,
+        found.map(([slot, limit]) => [JSON.stringify(slot), limit]),
+      );
+      ranks.set(rid, this.rank(rel, true));
+      for (const [key] of slots.get(rid)!) {
+        const at = [this.past, this.groups, rivals].flatMap((held) => [...(held.get(key) ?? [])]);
+        if (!facts.has(key)) facts.set(key, new Map(at));
+      }
+    }
+    const freed = new Set<string>();
+    const windows = new Map<string, Array<[Date, Date | null]>>();
+    const gone = ids.filter((rid) => ended.has(rid));
+    for (const rid of gone.sort((a, b) => compareRanked([ranks.get(b)!, b], [ranks.get(a)!, a]))) {
+      for (const [key, limit] of slots.get(rid)!) {
+        if (!rivals.has(key)) continue;
+        const newer = this.newer(facts.get(key)!, rid);
+        for (const [, o] of newer) if (!windows.has(o)) windows.set(o, this.factWindows(o, ended));
         const displaced = this.overlapBefore(newer, limit, rid, windows, ended.get(rid)![1]);
         if (displaced) ended.set(rid, displaced);
       }
       const [by] = ended.get(rid)!;
       if (bySource(by)) freed.add(rid);
       else if (!ended.has(by) && withdrawn.has(by)) freed.add(by);
+    }
+    for (const rid of stated) {
+      const above = (slots.get(rid) ?? []).map(([key]) => this.newer(facts.get(key)!, rid).map(([, o]) => o));
+      const held = (slots.get(rid) ?? []).some(([key, limit], i) => {
+        const group = this.groups.get(key);
+        return above[i]!.filter((o) => !withdrawn.has(o) && (slots.has(o) || group?.has(o))).length >= limit;
+      });
+      if (held) continue;
+      for (const o of above.flat()) {
+        if (withdrawn.has(o) && (!ended.has(o) || bySource(ended.get(o)![0]))) freed.add(o);
+      }
     }
     return [...freed];
   }
@@ -5275,26 +5303,31 @@ async function applyWithdrawals(
   const stated = await statedElsewhere(runner, ns, erasing, ids);
   const withdrawn = ids.filter((id) => !stated.has(id));
   if (!withdrawn.length) return [];
-  const rows = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", withdrawn);
+  const found = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", withdrawn);
+  const byHand = found.filter(isHand);
+  const rows = found.filter((row) => !isHand(row) && row.source_id !== erasing);
   const versions = await evidenceVersions(runner, ns, rows);
-  const latest = new Map<string, [Date, Props]>();
+  const latest = new Map<string, [Date, Date, string]>();
   for (const row of rows) {
-    if (row.source_id === erasing) continue;
     const rid = row.target_id as string;
     const version = versions.get(row.source_version as string)!;
     const history = loadsStored<Array<Record<string, string | null>>>(version, "replacements_json", [], "array");
-    const known = fromIso(history.at(-1)?.known_at ?? version.replaced_at)!;
-    const prev = latest.get(rid);
-    if (!prev || epochMicros(known) > epochMicros(prev[0])) latest.set(rid, [known, version]);
-  }
-  for (const [rid, [, version]] of latest) {
     const when = fromIso(version.replaced_at)!;
-    const rival = ended.get(rid);
-    if (!rival || epochMicros(when) < epochMicros(rival[1])) {
-      ended.set(rid, [version.replaced_by as string, when]);
-    }
+    const known = fromIso(history.at(-1)?.known_at) ?? when;
+    const by = version.replaced_by as string;
+    const prev = latest.get(rid);
+    const order = prev
+      ? epochMicros(known) - epochMicros(prev[0]) || epochMicros(when) - epochMicros(prev[1]) || comparePy(by, prev[2])
+      : 1;
+    if (order > 0) latest.set(rid, [known, when, by]);
   }
-  return tracker.checkWithdrawals(latest.keys(), ended);
+  for (const [rid, [, when, by]] of latest) {
+    if (byHand.some((row) => row.target_id === rid && handStands(row, when))) continue;
+    const rival = ended.get(rid);
+    if (!rival || epochMicros(when) < epochMicros(rival[1])) ended.set(rid, [by, when]);
+  }
+  const kept = ids.filter((id) => stated.has(id));
+  return tracker.checkWithdrawals(withdrawn, kept, ended);
 }
 
 /**
