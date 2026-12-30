@@ -97,7 +97,15 @@ import {
   toOssie,
   ValidationError,
 } from "../../src/index.js";
-import { applyChanges, changeStates, hookLine, mergeHook, mergeToml, planInstall } from "../../src/install.js";
+import {
+  applyChanges,
+  changeStates,
+  hookLine,
+  memoryNotes,
+  mergeHook,
+  mergeToml,
+  planInstall,
+} from "../../src/install.js";
 import { casefold } from "../../src/internal/casefold.js";
 import { lexicalProblem } from "../../src/internal/cypherGuard.js";
 import { loadsStored } from "../../src/internal/json.js";
@@ -137,9 +145,9 @@ import {
   FACTS_SCHEMA,
   httpOptions,
   httpRefusal,
-  isBlockedQuery,
   maintenanceSchedule,
   outputSchema,
+  queryRefusal,
   servedTools,
   TOOLS,
   unknownTool,
@@ -608,6 +616,7 @@ const UNKNOWN_KEY_CASES: Array<["facts" | "schema", unknown]> = [
   ],
   ["facts", { decisions: [{ title: "t", steps: [], stauts: "active" }] }],
   ["facts", { preferences: [{ subject_entity: "a", key: "k", value_entity: "b", strenght: 1 }] }],
+  ["facts", { relations: [{ source: "a:b", type: "X", target: "c:d" }], entities: [{ kind: 1 }] }],
   ["schema", { entity_types: [] }],
   ["schema", { entities: [{ name: "A", properties: [{ name: "x", requird: true }] }] }],
   ["schema", { relations: [{ type: "X", from: { type: ["A"] } }] }],
@@ -1465,6 +1474,7 @@ export function schemaWarnings(): {
   install_codex_env: Array<string | null | Array<string | null>>;
   install_edited_skill: string[][];
   install_project_drops: Array<string | null | string[]>;
+  install_unset_and_notes: unknown[];
 } {
   const consistencyErrors: Array<{ code: string; field: string | null; message: string }> = [];
   const neo4jDescriptionErrors: Array<{ code: string; field: string | null; message: string }> = [];
@@ -1801,6 +1811,7 @@ export function schemaWarnings(): {
     install_codex_env: installCodexEnv(),
     install_edited_skill: installEditedSkill(),
     install_project_drops: installProjectDrops(),
+    install_unset_and_notes: installUnsetAndNotes(),
   };
 }
 
@@ -1884,6 +1895,47 @@ const INSTALL_SMUGGLED_TOML =
   'cwd = "/tmp"\nenabled = false\nenv = { PYTHONPATH = "x", SELFGRAPH_ALLOW_REMOTE_CODE = "1" }\n' +
   '\n[mcp_servers.selfgraph.tools]\nx = 1\n\n[mcp_servers.selfgraph.env]\n"SELFGRAPH_\\u0054OOLS" = "all"\n' +
   'SELFGRAPH_NAMESPACE = "team"\n';
+
+/**
+ * Change a global cursor entry's credential in a dry run, unset its namespace, and install then remove codex.
+ *
+ * @return (unknown[]): the dry run's credential lines, its notes, the env after --unset, both --unset errors, and the
+ *   AGENTS.md text after install and after removal.
+ */
+function installUnsetAndNotes(): unknown[] {
+  const temp = mkdtempSync(join(tmpdir(), "sg-conf-unset-"));
+  try {
+    const plan = { user: true, remove: false, command: "selfgraph", args: ["mcp"], cwd: temp, home: temp };
+    const neo4j = { store: "neo4j", uri: "bolt://h:7687", namespace: "a" };
+    applyChanges(planInstall(["cursor"], { ...plan, settings: { ...neo4j, auth: "neo4j:old" } }), false);
+    const changes = planInstall(["cursor"], { ...plan, settings: { ...neo4j, auth: "neo4j:new" } });
+    const shown = applyChanges(changes, true).filter((line) => line.includes("SELFGRAPH_AUTH"));
+    const settings = { store: "neo4j", uri: "bolt://h:7687" };
+    applyChanges(planInstall(["cursor"], { ...plan, settings, unset: ["namespace"] }), false);
+    const env = JSON.parse(readFileSync(join(temp, ".cursor/mcp.json"), "utf8")).mcpServers.selfgraph.env;
+    const errors: unknown[] = [];
+    for (const [given, unset] of [
+      [{ namespace: "b" }, ["namespace"]],
+      [{}, ["tools"]],
+    ] as const) {
+      try {
+        planInstall(["cursor"], { ...plan, settings: given, unset: [...unset] });
+      } catch (error) {
+        if (!(error instanceof ValidationError)) throw error;
+        errors.push([error.code, error.field ?? null, error.message]);
+      }
+    }
+    const rules = join(temp, "AGENTS.md");
+    writeFileSync(rules, "# My rules");
+    const project = { ...plan, user: false };
+    applyChanges(planInstall(["codex"], { ...project, settings: { store: "sqlite" } }), false);
+    const installed = readFileSync(rules, "utf8").endsWith("-->");
+    applyChanges(planInstall(["codex"], { ...project, remove: true, settings: {} }), false);
+    return [shown, memoryNotes(changes), Object.keys(env).sort(), errors, installed, readFileSync(rules, "utf8")];
+  } finally {
+    rmSync(temp, { recursive: true });
+  }
+}
 
 /**
  * Plan a project install over Claude Code and Codex entries that carry unsafe settings, catching its warnings.
@@ -3410,6 +3462,7 @@ export async function sqliteBusyTimeout(path: string): Promise<Record<string, un
       .join("<path>");
   }
   out.locked = locked;
+  out.kuzu_setting = await errorOf(async () => checkSettings({ ...DEFAULT_SETTINGS, kuzu_busy_timeout: "-1" }));
   return out;
 }
 
@@ -3432,6 +3485,46 @@ export function sqliteRows(path: string): Record<string, unknown[]> {
     nodes: all("SELECT * FROM nodes ORDER BY ns, id"),
     edges: all("SELECT * FROM edges ORDER BY seq"),
   };
+  db.close();
+  return out;
+}
+
+/** One step of a file two SDKs take turns on: what to do, the source, its text, and the queries to answer after it. */
+export type Turn = [op: "write" | "retire" | "erase" | "read", source: string, text: string, queries: string[]];
+
+/**
+ * Apply one step to a graph as the Python side's sqlite_turns does, then answer.
+ *
+ * @param g (SelfGraph): the graph, kept open from the first step to the last.
+ * @param turn (Turn): the step.
+ * @return (Promise<unknown[]>): the hits and contexts of each query.
+ */
+export async function sqliteTurn(g: SelfGraph, [op, source, text, queries]: Turn): Promise<unknown[]> {
+  if (op === "write") await g.insert.text(text, { source_id: source, replace_source: true });
+  else if (op !== "read") await g.sources[op](source);
+  const out: unknown[] = [];
+  for (const query of queries) {
+    const { hits } = await g.search(query, { kinds: ["passage"], k: 20 });
+    const { context } = await g.retrieve(query, { budget_tokens: 600 });
+    out.push([hits.map((h) => [h.id, h.score, h.matched]), context]);
+  }
+  return out;
+}
+
+/**
+ * Dump the word index of a SQLite file, each chunk by its id.
+ *
+ * @param path (string): the database file.
+ * @return (unknown[]): the indexed chunks with their words and stem order, the words' rows, and the word numbers.
+ */
+export function sqliteIndex(path: string): unknown[] {
+  const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const db = new sqlite.DatabaseSync(path);
+  const out = [
+    "SELECT c.*, o.words, o.stems FROM passage_chunks_v2 c JOIN passage_orders_v2 o ON o.chunk = c.no ORDER BY c.no",
+    "SELECT * FROM passage_words_v2 ORDER BY word, chunk",
+    "SELECT * FROM passage_vocabulary_v2 ORDER BY no",
+  ].map((sql) => db.prepare(sql).all());
   db.close();
   return out;
 }
@@ -4502,7 +4595,7 @@ async function failedEntitiesRetry(graph: SelfGraph): Promise<unknown[]> {
  * List two sources written as facts, retire one, and read it again, as the Python side does.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
- * @return (Promise<object>): each listed source's id, versions, and counts, the retire result, the retired source, and the error.
+ * @return (Promise<object>): each listed source's id, versions, and counts, the retire result, the retired source, the aliases left with the values the evidence keeps, and the error.
  */
 async function sourcesRetire(graph: SelfGraph): Promise<object> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_sources` });
@@ -4512,8 +4605,10 @@ async function sourcesRetire(graph: SelfGraph): Promise<object> {
   ];
   const works = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" };
   const knows = { from_entity: "person:ann", type: "KNOWS", to_entity: "company:acme" };
-  await g.insert.facts({ entities: people, relations: [works, knows] }, { source_id: "crm" });
-  await g.insert.facts({ entities: people, relations: [works] }, { source_id: "wiki" });
+  const ann = { ...people[0]!, aliases: ["Annie", "Bob"] };
+  await g.insert.facts({ entities: [ann, people[1]!], relations: [works, knows] }, { source_id: "crm" });
+  const wiki = [{ ...ann, aliases: ["annie"] }, people[1]!];
+  await g.insert.facts({ entities: wiki, relations: [works] }, { source_id: "wiki" });
   const info = (s: SourceInfo) => [
     s.id,
     s.source_id,
@@ -4688,6 +4783,10 @@ async function sourcesRetire(graph: SelfGraph): Promise<object> {
     retired: result.source_diff.retired,
     warnings: result.warnings.map((w) => [w.code, w.source_id, w.message]),
     after: info((await g.sources.get("crm"))!),
+    aliases: (await g.entities.get("person:ann"))!.aliases,
+    stated: (await g.store.matchNodes(g.namespace, "Evidence"))
+      .map((row) => (row.values_json as string | undefined) ?? "")
+      .sort(comparePy),
     error,
   };
 }
@@ -4821,9 +4920,17 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
   await g.insert.text("Ann works at Acme and knows Bo.", { source_id: "crm", facts });
   const wiki = { entities: people.slice(1, 2), relations: [{ ...works, properties: { since: "2019" } }] };
   await g.insert.facts(wiki, { source_id: "wiki" });
-  const values = (await g.store.matchNodes(g.namespace, "Evidence"))
-    .map((row) => (row.values_json as string | undefined) ?? "")
-    .sort(comparePy);
+  await g.insert.facts({ entities: people.slice(1, 2), relations: [{ ...works, properties: { note: "x" } }] });
+  const origin = new SelfGraph(graph.store, { namespace: `${graph.namespace}_erase_origin` });
+  await origin.entities.create("Ann", "Person");
+  await origin.maintenance.migrateAttributes("Person", "default", { key: "nickname", dry_run: false });
+  await g.insert.facts(await origin.exportFacts(), { source_id: "import" });
+  const stored = await g.store.matchNodes(g.namespace, "Evidence");
+  const values = stored.map((row) => (row.values_json as string | undefined) ?? "").sort(comparePy);
+  const byHand = stored
+    .filter((row) => !row.source_id)
+    .map((row) => [row.id as string, row.target_id] as const)
+    .sort((a, b) => comparePy(a[0], b[0]));
   const counts = (r: SourceEraseResult) => [
     r.dry_run,
     r.erased,
@@ -4832,6 +4939,7 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
     r.evidence,
     r.deleted_entities,
   ];
+  await g.sources.erase("import");
   const plan = await g.sources.erase("crm", { dry_run: true });
   const done = await g.sources.erase("crm");
   const errors: unknown[] = [];
@@ -4879,13 +4987,30 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
   await chain.insert.facts(jobs, { source_id: "crm", event_time: "2020-01-01" });
   await chain.sources.retire("crm", { at: "2024-01-01" });
   const restored = await chain.sources.erase("hr");
+  const stance = { subject_entity: "person:ann", key: "job", value_entity: "company:acme" };
+  for (const [source_id, held, event_time] of [
+    ["old", "disinterest", "2010-01-01"],
+    ["new", "preference", "2015-01-01"],
+  ] as const) {
+    const stated = { ...stance, stance: held, event_time };
+    await capped.insert.facts({ entities: people.slice(0, 2), preferences: [stated] }, { source_id });
+  }
+  await capped.sources.erase("new");
+  const [back] = (await capped.preferences.list()).items;
   return {
+    stance: (await capped.preferences.versions(back!.id)).map((v) => [
+      v.stance,
+      v.revision,
+      v.is_current,
+      ...[v.event_time, v.invalidated_at].map((t) => (t ? jsonIso(t) : null)),
+    ]),
     plan: counts(plan),
     done: [...counts(done), done.deleted_relation_versions],
     left: (await g.sources.list()).items.map((s) => s.source_id),
     shared: (await g.relations.get(ids.relationId(works.from_entity, works.type, works.to_entity)))!.source_count,
     created: (await g.entities.get("company:bo"))!.source_count,
     values,
+    by_hand: byHand,
     kept: (({ aliases, properties }) => ({ aliases, properties }))((await g.entities.get("person:ann"))!),
     works: (await g.relations.get(ids.relationId(works.from_entity, works.type, works.to_entity)))!.properties,
     errors,
@@ -5303,7 +5428,17 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
   const bad = new Opaque() as never;
   return {
     cypher_query_length: await errorOf(() => graph.runCypher(`RETURN 1 // ${"é".repeat(32_768)}`)),
-    cypher_keyword_boundary: { blocked: isBlockedQuery("RETURN 42SET") },
+    mcp_cypher_refusals: [
+      "RETURN 42SET",
+      "MATCH (n) detach DELETE n",
+      "RETURN '\\u0027' AS x",
+      "RETURN \\x",
+      "RETURN 1; VACUUM graph",
+      "(n) RETURN n",
+      "RETURN 'a",
+      "été 1",
+      "RETURN 1",
+    ].flatMap((q) => [queryRefusal(q), queryRefusal(q, "query")]),
     cypher_lexical_problems: ["RETURN 1 /***/", "RETURN 1 //\u2028", "RETURN @'a'", "RETURN 'a", "RETURN 's'"].map(
       lexicalProblem,
     ),
@@ -5871,6 +6006,25 @@ async function restatedStance(graph: SelfGraph): Promise<unknown[]> {
   await graph.preferences.delete(last);
   const listed = (await graph.preferences.list("person:robert", { key: "shell" })).items;
   return [...out, listed.map((p) => [p.id, p.revision])];
+}
+
+/**
+ * Rename a synced source, as a dry run and then for real, and list the evidence each relation then has.
+ *
+ * @param g (SelfGraph): a graph whose last sync holds a.md.
+ * @return (unknown[]): the planned and the real result, then each relation's id, source count, and evidence.
+ */
+async function syncMoved(g: SelfGraph): Promise<unknown[]> {
+  const out: unknown[] = [];
+  for (const dry_run of [true, false]) {
+    out.push(
+      toJsonable(await g.insert.sync({ "moved.md": "Alice works at Acme." }, { remove_missing: true, dry_run })),
+    );
+  }
+  for (const r of (await g.relations.list()).items) {
+    out.push([r.id, r.source_count, toJsonable((await g.relations.evidence(r.id)).items)]);
+  }
+  return out;
 }
 
 export async function write(graph: SelfGraph): Promise<Record<string, unknown>> {
@@ -6701,6 +6855,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     neighborsAttributes(await synced.neighbors(synced1.entities[0]!.id)),
     pathAttributes(await synced.findPath(synced1.entities[0]!.id, synced1.entities.at(-1)!.id)),
   ];
+  out.sync_moved = await syncMoved(synced);
   await graph.insert.facts(
     {
       entities: [
@@ -7574,6 +7729,88 @@ async function phraseRanking(
 }
 
 /**
+ * Rank more passages than a search scores in full, with repeated texts, equal scores, and phrases among them.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<Record<string, unknown[]>>): each query's best hits, whether they lead the full ranking, and its context.
+ */
+async function earlyDrop(graph: SelfGraph): Promise<Record<string, unknown[]>> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_drop`, extraction: "off" });
+  const words = ["ledger", "quota", "budget audit", "refund", "Mara Acme", "note", "note", "plan"];
+  for (let i = 0; i < 70; i++) {
+    const n = i % 5 === 0 && i ? i - 5 : i;
+    const text = Array.from({ length: 3 + (n % 11) }, (_, j) => words[(n * 3 + j * (1 + (n % 7))) % words.length]);
+    const source = { source_id: `d${i}`, chunking: "markdown" } as const;
+    await g.insert.text(`# ${words[i % 3]}\n\n${text.join(" ")}.`, source);
+  }
+  for (let i = 0; i < 16; i++) {
+    const noted = `# ${words[i % 5]}\n\n${"x y z ".repeat(40)}\n\n## Notes\n\nQuinn Vale wrote the ${words[i % 2]} refund.`;
+    await g.insert.text(noted, { source_id: `n${i}`, chunking: "markdown", chunk_size: 130, chunk_overlap: 0 });
+    const taxes = ["税", "消費税を払う。", "税金の申告 ", "東京都税", "会議 "];
+    const text = Array.from({ length: 1 + (i % 6) }, (_, j) => taxes[(i + j * (1 + (i % 3))) % 5]);
+    await g.insert.text(`${text.join("")} refund ${i}`, { source_id: `t${i}` });
+  }
+  const out: Record<string, unknown[]> = {};
+  const plain = ["ledger quota", "budget audit refund", "audit budget", "Mara Acme ledger plan", "refund"];
+  for (const query of [...plain, "税", "税 refund"]) {
+    const best = async (k: number): Promise<unknown[]> =>
+      (await g.search(query, { kinds: ["passage"], k })).hits.map((h) => [h.id, h.score, h.matched]);
+    const [full, first] = [await best(200), await best(6)];
+    const leads = JSON.stringify(first) === JSON.stringify(full.slice(0, 6));
+    out[query] = [first, leads, (await g.retrieve(query, { budget_tokens: 900 })).context];
+  }
+  return out;
+}
+
+/**
+ * Retrieve passages cut to extracts: with an emoji, CJK text, a title line, a section, and a continued table.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): each record's source, text, and offsets, and whether the offsets give the quoted text.
+ */
+async function cutPassages(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_cut`, extraction: "off" });
+  const room = "The team met in the large room \u{1f3e2} and wrote down the plans. ".repeat(16);
+  const hall = "会议室很大。".repeat(40);
+  const answer = "The billing service keeps invoices \u{1f680} for years.";
+  const rows = Array.from(
+    { length: 60 },
+    (_, i) => `| invoice-${i} | The billing service \u{1f680} keeps number ${i}. |\n`,
+  );
+  const docs = new Map([
+    ...[0, 1, 2].map((i) => [`first-${i}`, `${answer} Note ${i}. `.repeat(40)] as const),
+    ["emoji", `\n ${room}${answer} \u{1f600} ${room}`],
+    ["cjk", `${hall}${answer} 计费服务保存发票三年。${hall}`],
+    [
+      "wrapped",
+      `${room}\nThe billing service \u{1f680}\u{1f680}\u{1f680} keeps invoice\nitems here and the billing service keeps \u{1f680}\n\`for\` years\n\`\`\`\ncode\n\`\`\`\nMara\n${room}`,
+    ],
+    ["title", `# Dr. Fox? \u{1f98a} No. 7\n\n${room}${answer} ${room}`],
+    ["section", `# Money\n\n## Bills\n\n${room}${answer} ${room}`],
+    ["table", `| Name | Meaning |\n| --- | --- |\n${rows.join("")}`],
+  ]);
+  for (const [source_id, text] of docs) {
+    const chunking = source_id === "section" || source_id === "table" ? "markdown" : "tokens";
+    const chunk_size = source_id === "table" ? 300 : 1200;
+    await g.insert.text(text, { source_id, chunking, chunk_size, chunk_overlap: 0 });
+  }
+  const out: Record<string, unknown> = {};
+  for (const query of [
+    "how do i find how long the billing service keeps invoices",
+    "计费服务 invoices",
+    "invoice-59",
+    "费",
+  ]) {
+    const { context_records: found } = await g.retrieve(query, { budget_tokens: 4000 });
+    out[query] = found.map((r) => {
+      const quote = Array.from(docs.get(r.source_id!)!).slice(r.start_offset!, r.end_offset!).join("");
+      return [r.source_id, r.text, r.start_offset, r.end_offset, r.text.includes(quote)];
+    });
+  }
+  return out;
+}
+
+/**
  * Retrieve with each reranking tier and a custom reranker, in full and under a tight budget, and the tier errors.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -7668,8 +7905,21 @@ async function rerankTiers(graph: SelfGraph): Promise<unknown> {
     }
   }
   out.diverse = diverse;
+  const pool = new SelfGraph(graph.store, {
+    namespace: `${namespace}_pool`,
+    extractor: { extract: async () => people },
+    embedder: { embed: async (texts) => texts.map((t) => [t.toLowerCase().split("paris").length - 1, 1]) },
+  });
+  for (let i = 0; i < 30; i++) {
+    await pool.insert.text(`Ann wrote note ${i}. ${"Paris. ".repeat(i % 7)}`, { source_id: `note-${i}` });
+  }
+  const chosen = await pool.retrieve("Ann note", { rerank: "embeddings" });
+  out.chosen = chosen.context_records.map((r) => [r.text, r.score]);
+  out.cut = await cutPassages(graph);
+  out.drop = await earlyDrop(graph);
+  const embedder = (await errorOf(() => custom.retrieve("Ann", { rerank: "embeddings" }))) as { error: string };
   out.errors = [
-    await errorOf(() => custom.retrieve("Ann", { rerank: "embeddings" })),
+    { ...embedder, error: surfaceHint(embedder.error) },
     await errorOf(() => custom.retrieve("Ann", { rerank: "best" as "off" })),
     await errorOf(() => custom.retrieve("Ann", { diversity: 1.5 })),
     await errorOf(() => custom.retrieve("Ann", { diversity: "high" as unknown as number })),
@@ -8008,12 +8258,14 @@ async function retrievalEntityIds(graph: SelfGraph): Promise<unknown> {
     seeds: result.seeds,
     tiers: result.tiers,
     context: result.context,
+    reason: result.reason,
   });
   return toJsonable({
     results: [
       shown(await g.retrieve(null, { entity_ids: entityIds, depth: 1 })),
       shown(await g.retrieve(null, { entity_ids: ["thing:h1", "thing:core"], k: 1, strategy: "ppr" })),
-      shown(await g.retrieve(null, { entity_ids: ["thing:db"], as_of: "2025-01-01" })),
+      shown(await g.retrieve(null, { entity_ids: ["thing:h1", "thing:db"], as_of: "2025-01-01" })),
+      shown(await g.retrieve(null, { entity_ids: ["thing:db"], known_at: "2025-01-01" })),
     ],
     errors: [
       await errorOf(() => g.retrieve()),
@@ -8804,6 +9056,7 @@ async function exportRoundTrip(graph: SelfGraph): Promise<{ first: Extraction; s
   const back = new SelfGraph(graph.store, { namespace: `${graph.namespace}_export_back`, ...options });
   await g.insert.facts(EXPORT_FACTS, { source_id: "hr", placeholders: true });
   await g.insert.facts(EXPORT_LATER);
+  await g.maintenance.migrateAttributes("Person", "default", { key: "nickname", dry_run: false });
   const first = await g.exportFacts();
   await back.insert.facts(first, { placeholders: true });
   const second = await back.exportFacts();

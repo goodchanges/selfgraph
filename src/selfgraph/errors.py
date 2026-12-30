@@ -106,8 +106,9 @@ HINTS: dict[ErrorCode, str] = {
         "value."
     ),
     "credential_in_project": (
-        "Keep raw credentials out of project files. Reference the LLM key with --llm-api-key-env NAME, "
-        "or use --global for a private user config."
+        "Keep raw credentials out of project files. Pass --global to write the entry, with the credential in its "
+        "`env`, to your private user config. For the login or the LLM key, --auth-env NAME or --llm-api-key-env NAME "
+        "writes only the name of the variable that holds it."
     ),
     "invalid_setting": (
         "A graph setting is missing or invalid. Correct the setting named by the message or `field` in the "
@@ -119,8 +120,8 @@ HINTS: dict[ErrorCode, str] = {
         "the LLM unless the user asks."
     ),
     "embedder_required": (
-        "The `embeddings` seeds or rerank tier needs an embedder. Pass one with the SDK's `embedder` option. "
-        "Do not switch to another tier unless the user asks."
+        "The `embeddings` seeds or rerank tier needs an embedder. Pass one with the SDK's `embedder` option. The CLI "
+        "and MCP server cannot take one: there, ask the user before you use the tier the message names instead."
     ),
     "schema_required": (
         "Strict schema mode, exporting the schema, or suggesting what it lacks needs a schema. Pass one: the "
@@ -140,8 +141,9 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "immutable_identity": (
         "The change touches a field that is part of the object's id: an entity's type, a relation's endpoints "
-        "and type, or a preference's subject, stance, key, and value. Create a new object instead of updating "
-        "this one."
+        "and type, or a preference's subject, stance, key, and value. Change an entity's type with `entities.retype` "
+        "(CLI `entity retype`, MCP `retype_entity`). For a relation or preference, create a new one instead of "
+        "updating this one."
     ),
     "external_id_conflict": (
         "Two mentions of one entity id carry different values for an external id key. External ids are an "
@@ -190,8 +192,8 @@ HINTS: dict[ErrorCode, str] = {
         "lists. Reshape the plan, or use `neighbors`, `find_path`, or `retrieve` for a longer path."
     ),
     "read_only_query": (
-        "`run_cypher` runs a single read. Write through the typed tools instead. Do not reword the query to "
-        "get a write past the guard."
+        "`run_cypher` and `query --read-only` run a single read. Write through the typed tools or commands instead. "
+        "Do not reword the query to get a write past the guard."
     ),
     "remote_code_disabled": (
         "This MCP server does not fetch remote git URLs. Index a directory inside the server's working directory "
@@ -233,7 +235,11 @@ HINTS: dict[ErrorCode, str] = {
         "message; use the `did you mean` id when present, or list objects in that namespace to find the "
         "correct id. Do not create a placeholder to bypass the error."
     ),
-    "already_exists": "An object with this id already exists. Update it, or insert it, which upserts.",
+    "already_exists": (
+        "An object with this id already exists, or a property rename's new key is already set on an entity. Update "
+        "the object, or insert it, which upserts; for a property, pick a key no entity of the type has, or drop that "
+        "key first. When a retype or rename lands on a taken id, merge the two entities, or pick another type or name."
+    ),
     "extraction_failed": (
         "LLM extraction failed. The message carries the first failure. Check the LLM settings and the "
         "provider, then run the insert again."
@@ -281,9 +287,9 @@ HINTS: dict[ErrorCode, str] = {
         "retrying."
     ),
     "store_locked": (
-        "Another process has the embedded database open. Stop the process holding that database, or use a "
-        "different database path, then open the store again. Do not delete database files to release the "
-        "lock."
+        "Another process has the embedded database open. On Linux and macOS, `lsof` with the file's path lists that "
+        "process's id. Stop it, set `kuzu_busy_timeout` to wait for it, or use a different database path, then open "
+        "the store again. Do not delete database files to release the lock."
     ),
     "store_migration_required": (
         "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run "
@@ -881,7 +887,7 @@ CLOSED_WRITE_MESSAGE = (
 CLOSED_READ_MESSAGE = (
     "this SelfGraph was closed while a read was running and the read did not finish; run it again on a new SelfGraph"
 )
-LLM_HINT = "pass llm= to SelfGraph (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)"
+LLM_HINT = "pass llm= to SelfGraph (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL and use SelfGraph.from_env)"
 EMBEDDER_HINT = "pass embedder= to SelfGraph"
 RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings"
 STORE_CLOSED_MESSAGE = (
@@ -894,6 +900,7 @@ STORE_SQLITE_HINT = 'pass store="sqlite" (or SELFGRAPH_STORE=sqlite)'
 OTHER_ENGINE_HINT = 'pass store="neo4j" (or store="memgraph")'
 DECAY_HINT = "run maintenance.decay(dry_run=False) first"
 RETYPE_HINT = "use entities.retype to change its type"
+FIND_HINT = "to look one up by name, use entities.find"
 KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
 
 
@@ -1053,8 +1060,10 @@ def setting_hint(key: str) -> str:
 
 _SURFACE_HINTS = (
     (LLM_HINT, "pass --llm-provider and --llm-model (or SELFGRAPH_LLM_*)"),
-    (RERANK_EMBEDDER_HINT, "only the SDK can take one; use --rerank lexical here"),
-    (EMBEDDER_HINT, "only the SDK can take one; use --seeds bm25 or synonyms here"),
+    (RERANK_EMBEDDER_HINT, "the CLI cannot take one; use --rerank lexical"),
+    (EMBEDDER_HINT, "the CLI cannot take one; use --seeds bm25 or synonyms"),
+    (RETYPE_HINT, "run selfgraph entity retype ID TYPE to change its type"),
+    (FIND_HINT, "to look one up by name, run selfgraph entity find NAME"),
     (TOKEN_HINT, "pass --auth TOKEN (or SELFGRAPH_AUTH)"),
     (STORE_KUZU_HINT, "pass --store kuzu (or SELFGRAPH_STORE=kuzu)"),
     (STORE_HYDRADB_HINT, "pass --store hydradb (or SELFGRAPH_STORE=hydradb)"),
@@ -1079,6 +1088,9 @@ _SURFACE_HINTS = (
 _MCP_HINTS = (
     (DECAY_HINT, "call maintenance_decay with dry_run false first"),
     (RETYPE_HINT, "call retype_entity to change its type"),
+    (FIND_HINT, "to look one up by name, call find_entities"),
+    (RERANK_EMBEDDER_HINT, "the MCP server cannot take one; set rerank to lexical"),
+    (EMBEDDER_HINT, "the MCP server cannot take one; set seeds to bm25 or synonyms"),
 )
 
 _CONNECT_CODES = {

@@ -21,26 +21,40 @@ from contextvars import ContextVar
 from operator import attrgetter, itemgetter
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, NoReturn, TypeVar, cast, get_args
+from typing import Any, NoReturn, TextIO, TypeVar, cast, get_args
 
 from . import _ops
 from ._context import CONTEXT_FORMATS
 from ._diagram import DIAGRAM_FORMATS, graph_html, neighbors_dot, neighbors_mermaid, subgraph_dot, subgraph_mermaid
 from ._diff import _field, timeline_view
-from ._human import COLORS, OUTPUTS, _count, color_on, log_level, output_mode, paint, summary, write_note
+from ._human import (
+    COLORS,
+    OUTPUTS,
+    _count,
+    color_on,
+    log_level,
+    moved_name,
+    output_mode,
+    paint,
+    summary,
+    write_note,
+)
 from ._install import (
     _ARG_SETTINGS,
     AGENTS,
     HYDRADB_INSTALL_WARNING,
+    SHARED_NAMESPACE,
     Change,
     _secret,
     apply_changes,
     apply_hooks,
     change_states,
+    hook_shares_default,
     hook_status,
     hooked,
     install_llm,
     installed_settings,
+    memory_notes,
     missing_code_grammar,
     missing_server_packages,
     missing_store_package,
@@ -135,6 +149,7 @@ from .runtime import (
     scheduled_prune,
     settings_from_env,
     store_kind,
+    store_place,
     surfaced,
     sync_files,
     sync_glob,
@@ -405,6 +420,19 @@ class _Parser(argparse.ArgumentParser):
         self._given = list(arg_strings)
         return super()._parse_known_args(arg_strings, *args, **kwargs)
 
+    def _get_value(self, action: argparse.Action, arg_string: str) -> Any:
+        """Convert a flag's value, naming this parser's command when the converter raises a coded error.
+
+        @param action (argparse.Action): the flag.
+        @param arg_string (str): its value as given.
+        @return (Any): the converted value; a ValidationError from the converter is raised as it is.
+        """
+        try:
+            return super()._get_value(action, arg_string)
+        except ValidationError:
+            _FAILED_COMMAND[0] = self.prog
+            raise
+
     def parse_args(
         self, args: Sequence[str] | None = None, namespace: argparse.Namespace | None = None
     ) -> argparse.Namespace:
@@ -542,7 +570,8 @@ def _kv(pairs: list[str] | None, flag: str, *, text: bool = False) -> dict[str, 
 
 async def _init(graph, args):
     await graph.initialize()
-    return {"ok": True, "store": args.store, "namespace": graph.namespace}
+    place = await store_place(graph.store, args.settings)
+    return {"ok": True, "store": args.store, "namespace": graph.namespace, **place}
 
 
 def _installed_version() -> str:
@@ -1129,7 +1158,7 @@ def _write_cli_file(path: str, content: str, label: str, field: str) -> None:
     @return (None): nothing.
     """
     try:
-        Path(path).write_text(content, encoding="utf-8")
+        Path(path).write_text(content, encoding="utf-8", newline="\n")
     except OSError as exc:
         kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
         raise ValidationError(f"cannot write the {label} to {path!r}: {kind}", field=field) from exc
@@ -1313,7 +1342,7 @@ async def _export_snapshot(graph, args):
             field="file",
         )
     try:
-        Path(args.file).write_text(f"{text}\n", encoding="utf-8")
+        Path(args.file).write_text(f"{text}\n", encoding="utf-8", newline="\n")
     except OSError as exc:
         kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
         raise ValidationError(f"cannot write the snapshot to {args.file!r}: {kind}", field="file") from exc
@@ -1328,8 +1357,20 @@ async def _import_snapshot(graph, args):
     @return (dict): the file and the node and edge counts.
     """
     lines = read_text(args.file).split("\n")
-    rows = [parse_json(line, f" in {args.file!r} line {i}", "file") for i, line in enumerate(lines, 1) if line.strip()]
-    return {"file": args.file, **(await graph.import_snapshot(rows, replace=args.replace)).model_dump()}
+    numbers = [i for i, line in enumerate(lines, 1) if line.strip()]
+    rows = [parse_json(lines[i - 1], f" in {args.file!r} line {i}", "file") for i in numbers]
+    try:
+        counts = await graph.import_snapshot(rows, replace=args.replace)
+    except ValidationError as exc:
+        row = re.match(r"snapshot row ([0-9]+) ", str(exc))
+        if row is None or int(row[1]) >= len(numbers):
+            raise
+        line = numbers[int(row[1])]
+        raise ValidationError(f"{exc} (line {line} of {args.file!r})", code=exc.code, field=exc.field) from exc
+    source = rows[0].get("namespace") if isinstance(rows[0], dict) else None
+    if isinstance(source, str) and source != graph.namespace:
+        _note(args, f"the snapshot was exported from namespace {source!r} and is now in {graph.namespace!r}")
+    return {"file": args.file, "namespace": graph.namespace, **counts.model_dump()}
 
 
 async def _drop_namespace(graph, args):
@@ -1456,7 +1497,7 @@ async def _export_obsidian(graph, args):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
         digests = {path: hashlib.sha256(notes[path]).hexdigest() for path in sorted(notes)}
-        (folder / _VAULT_MANIFEST).write_text(f"{dumps({'notes': digests})}\n", encoding="utf-8")
+        (folder / _VAULT_MANIFEST).write_text(f"{dumps({'notes': digests})}\n", encoding="utf-8", newline="\n")
         kept = [path for path, digest in edited.items() if _note_digest(folder / path) == digest]
     except OSError as exc:
         code = exc.errno
@@ -1588,7 +1629,7 @@ async def _watch(graph, args) -> AsyncIterator[str]:
     @param graph (SelfGraph): the open graph.
     @param args (argparse.Namespace): the parsed sync command; watch_interval holds the poll seconds or None.
     @return (AsyncIterator[str]): a line with the folder, its file count, and the poll seconds, then one line per source
-        each sync added, updated, removed, or failed.
+        each sync added, updated, moved, removed, or failed.
     """
     folder = Path(args.directory)
     globs = [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS]
@@ -1613,7 +1654,8 @@ async def _watch(graph, args) -> AsyncIterator[str]:
                 found = seen | found
             for source in result.sources:
                 if source.status != "unchanged":
-                    yield _changed_line(source.status, source.source_id, source.source_diff)
+                    name = moved_name(source.source_id, source.moved_from)
+                    yield _changed_line(source.status, name, source.source_diff)
         if seen is not None and scan.unreadable:
             found = seen | found
         seen = found
@@ -2096,6 +2138,13 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
                 "(default 5; 0 waits not at all)"
             },
         ),
+        (
+            "--kuzu-busy-timeout",
+            {
+                "help": "seconds to wait for another process to close a Kuzu or LadybugDB file before store_locked "
+                "(default 0; 0 waits not at all)"
+            },
+        ),
     ]
     for flag, options in flags:
         names = (_SHORT_FLAGS[flag], flag) if flag in _SHORT_FLAGS else (flag,)
@@ -2152,8 +2201,8 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_help = "run the MCP server over stdio or streamable HTTP; it honours the global options listed below"
     mcp = sub.add_parser("mcp", help="run the MCP server over stdio or streamable HTTP", description=mcp_help)
     mcp.add_argument("--transport", choices=["stdio", "http"], default="stdio", help="default stdio")
-    mcp.add_argument("--host", default="127.0.0.1", help="HTTP address to bind (default 127.0.0.1)")
-    mcp.add_argument("--port", default="8765", help="HTTP port (default 8765)")
+    mcp.add_argument("--host", help="HTTP address to bind (default 127.0.0.1)")
+    mcp.add_argument("--port", help="HTTP port (default 8765)")
     mcp.add_argument(
         "--token",
         help="bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN, else a random one printed on "
@@ -2209,6 +2258,13 @@ def build_parser() -> argparse.ArgumentParser:
     ins.add_argument("--read-only", action="store_true", default=None, help=_INSTALL_READ_ONLY_HELP)
     ins.add_argument("--url", help=_INSTALL_URL_HELP)
     ins.add_argument("--pin-namespace", action=argparse.BooleanOptionalAction, default=None, help=_INSTALL_PIN_HELP)
+    ins.add_argument(
+        "--unset",
+        action="append",
+        default=[],
+        metavar="SETTING",
+        help="drop a setting an earlier install wrote to the entry, such as namespace (repeatable)",
+    )
     _add_globals(ins, nested=True, listed=True)
     ins.set_defaults(func=None)
     analyze_help = "index this folder's code and docs, set up an agent to read the graph, and print a first query"
@@ -2428,7 +2484,7 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--k", type=int, default=20, help="seed count (default 20)")
     rt.add_argument("--max-nodes", type=int, default=200, help="entity cap (default 200)")
     rt.add_argument("--budget-tokens", type=int, default=3000, help="context budget (default 3000)")
-    rt.add_argument("--max-passages", type=int, default=6, help="most source passages, 0 for none (default 6)")
+    rt.add_argument("--max-passages", type=int, default=40, help="most source passages, 0 for none (default 40)")
     rt.add_argument("--type", action="append", help="keep only entities of this type and its subtypes (repeatable)")
     rt.add_argument("--relation-type", action="append", help="walk and keep only this relation type (repeatable)")
     rt.add_argument("--source-id", action="append", help="keep only what this source supports (repeatable)")
@@ -2784,13 +2840,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "retire the sources of files gone or now ignored since an earlier sync of DIRECTORY, whatever --glob "
-            "matches: relations only they stated are invalidated"
+            "matches: relations only they stated are invalidated; a file moved or renamed since keeps its facts "
+            "under its new path"
         ),
     )
     sy.add_argument(
         "--dry-run",
         action="store_true",
-        help="list the sources that would be added, updated, and removed, with no LLM call and no write",
+        help="list the sources that would be added, updated, moved, and removed, with no LLM call and no write",
     )
     sy.add_argument(
         "--force",
@@ -3229,7 +3286,7 @@ def build_parser() -> argparse.ArgumentParser:
     sr.add_argument("id", help="the source id")
     sr.add_argument("--at", type=_time("at"), help=f"when the source stopped stating its facts (default now; {_ISO})")
     sr.set_defaults(func=lambda g, a: g.sources.retire(a.id, at=a.at))
-    se = src.add_parser("erase", help="erase a source, its passages, and the facts no other source backs, for good")
+    se = src.add_parser("erase", help="erase a source, its passages, and the facts only it wrote, for good")
     se.add_argument("id", help="the source id")
     se.add_argument("--yes", action="store_true", help="confirm the erase, which cannot be undone")
     se.add_argument("--dry-run", action="store_true", help="list what the erase would delete and write nothing")
@@ -3430,8 +3487,9 @@ def _planned(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
     """
     check = getattr(args, "check", False)
     url = getattr(args, "url", None)
-    if url is not None and given:
-        flag = next(iter(given)).replace("_", "-")
+    unset = getattr(args, "unset", [])
+    if url is not None and (given or unset):
+        flag = next(iter(given), "unset").replace("_", "-")
         raise ValidationError(
             f"--url connects to a running server, which reads its own settings; drop --{flag}", field="url"
         )
@@ -3445,7 +3503,7 @@ def _planned(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         settings={}
         if url
         else {
-            **_env_store(given, settings),
+            **{key: value for key, value in _env_store(given, settings).items() if key not in unset},
             **{key: value for key, value in given.items() if key not in ("tools", "read_only")},
         },
         cwd=Path.cwd(),
@@ -3456,6 +3514,7 @@ def _planned(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         session_hook=getattr(args, "session_hook", False),
         check=check,
         url=url,
+        unset=unset,
     )
     skipped = args.remove or check or url
     missing = None if skipped else missing_server_packages([c.store for c in changes if c.store])
@@ -3497,12 +3556,18 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         ):
             check_server_store(server_settings({**inherited, **dict(server)}), cwd)
     _apply(args, changes, settings)
-    if args.remove and (left := hooked()):
+    left = hooked() if args.remove else ()
+    if left:
         print(
             f"warning: {', '.join(left)} still run code index in the background; "
             "remove them with selfgraph code hook install --remove",
             file=sys.stderr,
         )
+    if args.remove or args.dry_run:
+        return 0
+    shared = any(entry.get("namespace", "default") == "default" for entry, _ in installed_settings(changes))
+    if shared and hook_shares_default():
+        _note(args, SHARED_NAMESPACE)
     return 0
 
 
@@ -3515,6 +3580,8 @@ def _apply(args: argparse.Namespace, changes: list[Change], settings: GraphSetti
     @return (None): nothing.
     """
     print("\n".join(apply_changes(changes, dry_run=args.dry_run)), flush=True)
+    for note in memory_notes(changes):
+        print(f"note: {note}", file=sys.stderr)
     remote = getattr(args, "url", None) or settings.auth_env
     if changes and not args.remove and settings.uri and store_kind(settings) == "hydradb" and not remote:
         from .stores._cypher import parse_auth
@@ -3568,6 +3635,7 @@ _ANALYZE_KEYS = (
     "schema_mode",
     "redact",
     "sqlite_busy_timeout",
+    "kuzu_busy_timeout",
     "telemetry",
     "telemetry_url",
 )
@@ -3841,6 +3909,8 @@ def _code_hook(args: argparse.Namespace, given: dict[str, str], settings: GraphS
     lines = apply_hooks(changes, args.remove)
     if lines:
         print("\n".join(lines), flush=True)
+    if not args.remove and settings.namespace == "default":
+        _note(args, SHARED_NAMESPACE)
     return 0
 
 
@@ -3945,8 +4015,76 @@ def _typed(parser: argparse.ArgumentParser, command: str, argv: list[str]) -> st
     return " ".join(words)
 
 
+class _OutputError(OSError):
+    pass
+
+
+class _Output:
+    def __init__(self, stream: TextIO) -> None:
+        """Wrap stdout so that a write it refuses, such as on a full disk, is told apart from any other OSError.
+
+        @param stream (TextIO): the real stdout, which every other attribute comes from.
+        """
+        self._stream = stream
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def _wrote(self, call: Callable[..., Any], *args: object) -> Any:
+        try:
+            return call(*args)
+        except BrokenPipeError:
+            raise
+        except OSError as exc:
+            raise _OutputError(exc.errno, exc.strerror) from exc
+
+    def write(self, text: str) -> int:
+        return self._wrote(self._stream.write, text)
+
+    def flush(self) -> None:
+        self._wrote(self._stream.flush)
+
+
+def _mute_stdout() -> None:
+    """Point stdout at the null device, so the output it still buffers does not fail again at exit."""
+    null = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, sys.stdout.fileno())
+    finally:
+        os.close(null)
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Run the CLI, ending with one line and exit code 1 when stdout refuses the output, or with 141 on a closed pipe.
+
+    @param argv (list[str] | None): the arguments, or None for the process's own.
+    @return (int): the exit code.
+    """
     _utf8_stdio()
+    stdout = sys.stdout
+    sys.stdout = cast(TextIO, _Output(stdout))
+    try:
+        try:
+            return _main(argv)
+        finally:
+            sys.stdout.flush()
+    except BrokenPipeError:
+        _mute_stdout()
+        return 141
+    except _OutputError as exc:
+        _mute_stdout()
+        print(f"error: cannot write the output to stdout ({errno.errorcode.get(exc.errno or 0, exc)})", file=sys.stderr)
+        return 1
+    finally:
+        sys.stdout = stdout
+
+
+def _main(argv: list[str] | None = None) -> int:
+    """Parse the arguments and run the command, printing a coded error on failure.
+
+    @param argv (list[str] | None): the arguments, or None for the process's own.
+    @return (int): the exit code.
+    """
     set_entrypoint("cli")
     parser = build_parser()
     typed = sys.argv[1:] if argv is None else argv
@@ -4011,11 +4149,15 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             level = "error" if args.quiet else "debug" if (args.verbose or 0) > 1 else None
             given = {"maintenance_every": args.maintenance_every, "maintenance_prune": args.maintenance_prune}
             schedule = {key: value for key, value in {**given, "level": level}.items() if value is not None}
+            unused = [f"--{key}" for key in ("host", "port") if getattr(args, key) is not None]
+            if args.transport != "http" and unused:
+                verb = "is" if len(unused) == 1 else "are"
+                print(f"warning: {' and '.join(unused)} {verb} ignored without --transport http", file=sys.stderr)
             if args.transport == "http":
                 run_http(
                     settings,
-                    host=args.host,
-                    port=args.port,
+                    host="127.0.0.1" if args.host is None else args.host,
+                    port="8765" if args.port is None else args.port,
                     token=args.token,
                     token_file=args.token_file,
                     allowed_hosts=args.allowed_host,
@@ -4045,9 +4187,6 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         if args.command == "code" and args.action == "hook":
             return _code_hook(args, given, settings)
         return asyncio.run(_run_with_diagnostics(args, settings))
-    except BrokenPipeError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 141
     except KeyboardInterrupt:
         return 130
     except (SelfGraphError, FileNotFoundError, RuntimeError) as exc:

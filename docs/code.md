@@ -1079,6 +1079,11 @@ Run `graph.code.index` again after an edit and only what changed is written:
   an earlier index of the file stays as it was. Other files link only to what that
   index holds.
 
+A second index of an unchanged folder with the same options skips parsing and returns
+the recorded result, unless something else wrote to the namespace in between. The
+record is kept per SDK: after a run from the other SDK, the next run parses again.
+The read-only `postgres` store keeps no record, so parsing is never skipped there.
+
 Each file that retired relations adds one `fact_retired_by_source` warning that
 counts them, such as `40 relations were retired: source util/text.py was
 removed`, and its `source_diff.retired` lists their ids. `totals.retired` sums
@@ -1106,6 +1111,23 @@ writes git hooks that index this working tree again after each commit, merge, an
 `git rebase --abort` run none of those hooks, so run `code index` after them. The MCP `index_code` tool runs the same
 index on local directories inside the server's working directory or, when the server is started with
 `--allow-remote-code`, remote git URLs ([MCP](mcp.md#indexing-code)).
+
+## Code and notes in one store
+
+The git hooks and the MCP server both use the namespace `default` unless told
+otherwise, so indexed code and saved notes share one graph. `retrieve` ranks both
+together, and code that matches the question's words can push a note out of the
+context. Give the code its own namespace in the same store:
+
+```bash
+selfgraph --namespace code code hook install      # commits index into "code"
+selfgraph install claude                          # notes stay in "default"
+selfgraph --namespace code retrieve "who calls parse_config"
+```
+
+An agent reads the code graph after `use_namespace("code")` and returns to its notes with
+`use_namespace("default")`. Code that was indexed into `default` before stays there. To
+retire it, run `code index` on an empty folder, which removes the files it no longer finds.
 
 ## Several roots
 

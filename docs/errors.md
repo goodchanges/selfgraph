@@ -20,7 +20,7 @@ except SelfGraphError as exc:
 | `ValidationError` | `invalid_argument` | An argument, setting, or input fails validation. |
 | `NotFoundError` | `not_found` | A required record does not exist. |
 | `ConflictError` | `already_exists` | A write conflicts with the current state, such as `create` with an existing id. |
-| `SetupError` | `missing_package` | An LLM dependency is missing when constructing the client or graph. |
+| `SetupError` | `missing_package` | An LLM dependency is missing when constructing the client or graph. Other missing packages raise this code with another class; see [`missing_package`](#missing_package). |
 | `ExtractionError` | `extraction_failed` | Text extraction or the LLM contradiction judge fails (a missing or rejected API key, an unknown model, a call that failed with nothing extracted, or a failed judge call). |
 | `PromptTemplateError` | `invalid_prompt_template` | An extraction prompt template is malformed. |
 | `StoreError` | `query_failed` | The backend rejects a query, a connection fails, or the graph or store is closed. |
@@ -111,7 +111,7 @@ Every public method of the graph and its resources that takes arguments raises i
 
 #### `credential_in_project`
 
-Keep raw credentials out of project files. Reference the LLM key with --llm-api-key-env NAME, or use --global for a private user config.
+Keep raw credentials out of project files. Pass --global to write the entry, with the credential in its `env`, to your private user config. For the login or the LLM key, --auth-env NAME or --llm-api-key-env NAME writes only the name of the variable that holds it.
 
 #### `invalid_setting`
 
@@ -126,7 +126,8 @@ or `--llm-provider` and `--llm-model` in the CLI and MCP server. Do not lower
 #### `embedder_required`
 
 The `embeddings` seeds or rerank tier needs an embedder. Pass one with the
-SDK's `embedder` option. Do not switch to another tier unless the user asks.
+SDK's `embedder` option. The CLI and MCP server cannot take one: there, ask the
+user before you use the tier the message names instead.
 
 #### `schema_required`
 
@@ -161,6 +162,12 @@ ask the user to.
 LLM dependency checks raise `SetupError` at client or graph construction, before
 any extraction runs. Catch it separately from runtime `ExtractionError`.
 
+Other places raise the same code with another class: a store whose package is
+missing (Kuzu, LadybugDB, FalkorDB, Neo4j) raises `StoreError`, embeddings without
+the LLM packages raise `ExtractionError`, `install` raises `ValidationError`, and
+the MCP server without its package raises `SelfGraphError`. Check `code`, not the
+class.
+
 #### `outdated_package`
 
 An optional package is older than SelfGraph needs. Run the upgrade command in the
@@ -185,8 +192,11 @@ only the fields the message lists. Reshape the plan, or use `neighbors`,
 
 #### `read_only_query`
 
-`run_cypher` runs a single read. Write through the typed tools instead. Do not
-reword the query to get a write past the guard.
+`run_cypher` and `query --read-only` run a single read. Write through the typed
+tools or commands instead. Do not reword the query to get a write past the guard.
+
+The message names the keyword, escape, or opening word that was refused.
+[`run_cypher`](mcp.md#run_cypher) lists every blocked keyword.
 
 #### `remote_code_disabled`
 
@@ -288,13 +298,19 @@ namespace a closer id elsewhere can be missed.
 
 #### `already_exists`
 
-An object with this id already exists. Update it, or insert it, which upserts.
+An object with this id already exists, or a property rename's new key is already
+set on an entity. Update the object, or insert it, which upserts; for a
+property, pick a key no entity of the type has, or drop that key first. When a
+retype or rename lands on a taken id, merge the two entities, or pick another
+type or name.
 
 #### `immutable_identity`
 
 The change touches a field that is part of the object's id: an entity's type, a
 relation's endpoints and type, or a preference's subject, stance, key, and
-value. Create a new object instead of updating this one.
+value. Change an entity's type with `entities.retype` (CLI `entity retype`, MCP
+`retype_entity`). For a relation or preference, create a new one instead of
+updating this one.
 
 #### `external_id_conflict`
 
@@ -483,13 +499,15 @@ The connection to the backend failed. Check the host, port, and reason in the me
 
 #### `store_locked`
 
-Another process has the embedded database open. Stop the process holding that database, or use a different database path, then open the store again. Do not delete database files to release the lock.
+Another process has the embedded database open. On Linux and macOS, `lsof` with the file's path lists that process's id. Stop it, set `kuzu_busy_timeout` to wait for it, or use a different database path, then open the store again. Do not delete database files to release the lock.
+
+The other process is often an MCP server an agent started. The wait is `kuzu_busy_timeout` in settings (`--kuzu-busy-timeout`, `SELFGRAPH_KUZU_BUSY_TIMEOUT`), and `busy_timeout` / `busyTimeout` on `KuzuStore` and `LadybugStore`; it is 0 by default. In one process, such as a notebook, close each graph on the file: one that is still open keeps the lock ([Kuzu options](backends.md#store-options)).
 
 #### `store_migration_required`
 
 An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.
 
-No store is set, this project has no default SQLite file and has not been migrated, and its default Kuzu file exists, or with none `~/.selfgraph/default.kuzu` exists and the project has no local node folder yet. In the shared-file case the message also names `--store hydradb` to start this project empty. SelfGraph refuses to start an empty HydraDB graph beside it ([switching from Kuzu or SQLite](backends.md#switching-from-kuzu-or-sqlite)).
+No store is set, this project has no default SQLite file that holds data and has not been migrated, and its default Kuzu file exists, or with none `~/.selfgraph/default.kuzu` exists and the project has no local node folder yet. In the shared-file case the message also names `--store hydradb` to start this project empty. SelfGraph refuses to start an empty HydraDB graph beside it ([switching from Kuzu or SQLite](backends.md#switching-from-kuzu-or-sqlite)).
 
 #### `store_not_started`
 
@@ -619,7 +637,10 @@ Hints name the setting for the surface you use:
 | `pass llm_model= (or SELFGRAPH_LLM_MODEL)` | `the llm_model option` | `pass --llm-model (or SELFGRAPH_LLM_MODEL)` |
 | `run maintenance.decay(dry_run=False) first` | | `run maintenance decay --apply first` (CLI) |
 | | | `call maintenance_decay with dry_run false first` (MCP) |
-| `use entities.retype to change its type` | | `call retype_entity to change its type` (MCP) |
+| `use entities.retype to change its type` | | `run selfgraph entity retype ID TYPE to change its type` (CLI) |
+| | | `call retype_entity to change its type` (MCP) |
+| `pass embedder= to SelfGraph` | `pass embedder in the SelfGraph options` | `the CLI cannot take one; use --seeds bm25 or synonyms` (CLI) |
+| | | `the MCP server cannot take one; set seeds to bm25 or synonyms` (MCP) |
 
 MCP names the tool where the library names a call that has one.
 

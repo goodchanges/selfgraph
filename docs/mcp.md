@@ -8,6 +8,16 @@ SelfGraph's MCP server gives an agent the graph as tools. The
 | Python | `pip install "selfgraph[mcp]"` |
 | TypeScript | the `@modelcontextprotocol/sdk` peer package |
 
+The Python server needs `mcp` 2.2 or 2.3, and agent frameworks such as
+`langchain-mcp-adapters` and `crewai` need `mcp` below 2, so do not install them
+in one environment. Run the server from its own, and let the framework start that
+command over stdio or connect [over HTTP](#over-http):
+
+```bash
+uvx --from "selfgraph[mcp]" selfgraph mcp
+pipx run --spec "selfgraph[mcp]" selfgraph mcp
+```
+
 ## Quick setup
 
 `selfgraph install` writes the server entry into an agent's config. Restart the
@@ -27,6 +37,11 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
 | `gemini` (Gemini CLI) | `.gemini/settings.json` | `~/.gemini/settings.json` |
 | `windsurf` | none | `~/.codeium/windsurf/mcp_config.json` |
 | `codex` | `.codex/config.toml` | `~/.codex/config.toml` |
+
+With `--global`, a set `CLAUDE_CONFIG_DIR` or `CODEX_HOME` takes the place of
+`~/.claude` or `~/.codex`, as the agent itself reads it: `claude` then writes
+`.claude.json`, `CLAUDE.md`, and `skills/selfgraph/` in `$CLAUDE_CONFIG_DIR`, and
+`codex` writes `config.toml` and `AGENTS.md` in `$CODEX_HOME`.
 
 ### Which agent it picks
 
@@ -56,6 +71,9 @@ write. Every agent gets a memory block in its instructions file:
 | `windsurf` | none | `~/.codeium/windsurf/memories/global_rules.md` |
 | `codex` | `AGENTS.md` | `~/.codex/AGENTS.md` |
 
+Cursor has no user-level rules file, so `cursor --global` writes no memory block
+and prints a note that says so.
+
 Both say when to call `retrieve`, what to save, and to keep one namespace per
 project. They name only tools the entry's server serves:
 
@@ -73,6 +91,9 @@ since only an LLM turns a summary into decisions and preferences.
 **Edited skill files are kept.** Install records a hash of each file in
 `.selfgraph-install.json`. On a rerun it keeps a file you changed and names it;
 `--force` overwrites it. A skill folder with no record is overwritten.
+In a project, install never replaces a file that a symlink leads to, unless it is
+one install wrote itself, and not with `--force` either. A cloned repository can
+point such a link at your own files. Linked folders still work.
 
 **The rest of an instructions file is kept.** The block sits between
 `<!-- >>> selfgraph memory >>> -->` and `<!-- <<< selfgraph memory <<< -->`, each on
@@ -122,7 +143,7 @@ variables:
 | Who wrote the entry last | Variables kept |
 |--------------------------|----------------|
 | Install, as recorded in `~/.selfgraph/install-trust.json` | All but `SELFGRAPH_TOOLS` and `SELFGRAPH_ALLOW_REMOTE_CODE` |
-| Anyone else, such as a cloned repository | Only those that cannot send data or keys to another server: `SELFGRAPH_STORE`, `SELFGRAPH_START_LOCAL`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_NAMESPACE_FROM`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_LLM_MAX_TOKENS`, `SELFGRAPH_LLM_MAX_RETRIES`, `SELFGRAPH_LLM_REQUESTS_PER_MINUTE`, `SELFGRAPH_SQLITE_BUSY_TIMEOUT`, `SELFGRAPH_OUTPUT`, `SELFGRAPH_MAINTENANCE_EVERY`, and `SELFGRAPH_TELEMETRY`, so a shared `SELFGRAPH_TELEMETRY=false` stays. `SELFGRAPH_TELEMETRY_URL` is dropped, since it chooses where reports go. Pass a connection or LLM setting, such as `--uri` or `--llm-base-url`, again. |
+| Anyone else, such as a cloned repository | Only those that cannot send data or keys to another server: `SELFGRAPH_STORE`, `SELFGRAPH_START_LOCAL`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_NAMESPACE_FROM`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_LLM_MAX_TOKENS`, `SELFGRAPH_LLM_MAX_RETRIES`, `SELFGRAPH_LLM_REQUESTS_PER_MINUTE`, `SELFGRAPH_SQLITE_BUSY_TIMEOUT`, `SELFGRAPH_KUZU_BUSY_TIMEOUT`, `SELFGRAPH_OUTPUT`, `SELFGRAPH_MAINTENANCE_EVERY`, and `SELFGRAPH_TELEMETRY`, so a shared `SELFGRAPH_TELEMETRY=false` stays. `SELFGRAPH_TELEMETRY_URL` is dropped, since it chooses where reports go. Pass a connection or LLM setting, such as `--uri` or `--llm-base-url`, again. |
 
 Install prints a warning on stderr for each key it drops, such as `cwd`, `envFile`,
 `--tools`, or `--read-only`. When the trust file is not writable, a project install
@@ -138,9 +159,16 @@ stops before it writes anything.
   does not parse is left alone, and install fails before it writes, naming the
   line and column of a JSON error.
 - **`--dry-run`.** Prints what would change.
+- **`--dry-run`.** Prints what would change. A credential shows as `***`; a
+  changed one shows as `*** (changed)` on the new line.
+- **`--unset SETTING`.** Drops a setting an earlier install wrote to the entry,
+  such as `--unset namespace` for `SELFGRAPH_NAMESPACE`. Repeat it for more.
+  A setting cannot be given and unset in one run. `--unset start_local` leaves
+  `SELFGRAPH_START_LOCAL` to the agent's environment until the next install.
 - **`--remove`.** Deletes the entry, the skill files install wrote, and the memory
   block, then any config, instructions file, or skill folder left empty. Other
-  folders stay. A symlinked file is emptied, never deleted.
+  folders stay. A symlinked file is emptied, never deleted. An instructions file
+  that had no final newline before install gets none back.
 
 ### Checks before writing
 
@@ -659,7 +687,7 @@ default 50) and `[cursor]`.
 | `upsert_text`, `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]`, `[chunking]` (`tokens` or `markdown`, see [markdown chunking](inserting.md#markdown)), `[facts]` (stored with the text instead of extracting, with the same typed schema as `insert_facts`, see [facts with their text](inserting.md#facts-with-their-text)), `[force]` (extract text the source already holds [again](inserting.md#inserting-the-same-text-again)), `[restate]` (default true; false finishes a version written [over several calls](inserting.md#facts-with-their-text)), `[full_result]` (default false; [result size](#result-size)) |
 | `upsert_facts`, `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`, each field typed and described in the tool schema; an endpoint is an id or `{type, name}`, see [from facts](inserting.md#from-facts)), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)), `[replace_source]` (the facts [replace](inserting.md#from-facts) what `source_id` stated before), `[full_result]` (default false; [result size](#result-size)) |
 | `index_code` | `[paths]` (local directories inside the working directory or, with `--allow-remote-code`, remote git URLs, default the directory itself), `[ref]` (remote branch, tag or commit), `[languages]`, `[remove_missing]` (default true), `[scip]` (SCIP index files inside the working directory) ([indexing code](#indexing-code)) |
-| `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`), `[force]` (default false), `[dry_run]` (default false), `[full_result]` (default false; [result size](#result-size)) ([syncing a folder](#syncing-a-folder)) |
+| `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`; an empty list is refused), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`), `[force]` (default false), `[dry_run]` (default false), `[full_result]` (default false; [result size](#result-size)) ([syncing a folder](#syncing-a-folder)) |
 | `code_impact` | `entity_id` or `changes` (unified diff text, or each path's `[start, end]` line ranges, [impact of a change](code.md#impact-of-a-change)), `[direction]` (`in`, the default, or `out`), `[types]` (default `CALLS`, `CONSTRUCTS`, and `REFERENCES`), `[max_depth]` (default none), `[limit]` (default 500), `[as_of]`, `[known_at]`, `[at_commit]` ([reading at a commit](code.md#reading-at-a-commit)), `[tests]` (default false, [tests that reach a symbol](code.md#tests-that-reach-a-symbol)) ([impact](code.md#impact)) |
 | `code_unused` | `[skip_handlers]`, `[skip_tests]`, `[skip_exported]` (each default false), `[limit]` (default 500) ([unused functions](code.md#unused-functions)) |
 | `code_endpoints` | `entity_id`, `[limit]` (default 500) ([endpoints that reach a symbol](code.md#endpoints-that-reach-a-symbol)) |
@@ -696,14 +724,14 @@ default 50) and `[cursor]`.
 | `list_sources` | none ([sources](resources.md#sources)) |
 | `get_source` | `source_id` |
 | `forget_source` | `source_id`, `mode` (`retire` or `erase`), `[dry_run]` (default false, `erase` only) ([sources](resources.md#sources)) |
-| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]` (`bfs`, `dfs`, or `ppr`), `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]` (a git commit, [reading at a commit](code.md#reading-at-a-commit)), `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[number_passages_only]`, `[rerank]`, `[diversity]` (0 to 1, default 0; [diversity](retrieval.md#diversity)), `[max_passages]` (default 6), `[types]`, `[relation_types]`, `[source_ids]` ([parameters](retrieval.md#parameters)), `[include_subgraph]` (default false; [result size](#result-size)), `[format]` (`json` or `mermaid`, default `json`), `[explain]` (default false; [score parts](retrieval.md#score-parts)) |
+| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]` (`bfs`, `dfs`, or `ppr`), `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]` (a git commit, [reading at a commit](code.md#reading-at-a-commit)), `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[number_passages_only]`, `[rerank]`, `[diversity]` (0 to 1, default 0; [diversity](retrieval.md#diversity)), `[max_passages]` (default 40), `[types]`, `[relation_types]`, `[source_ids]` ([parameters](retrieval.md#parameters)), `[include_subgraph]` (default false; [result size](#result-size)), `[format]` (`json` or `mermaid`, default `json`), `[explain]` (default false; [score parts](retrieval.md#score-parts)) |
 | `check_citations` | `answer` ([citations](#citations)) |
 | `search` | `query`, `[types]`, `[kinds]` (`entity`, `passage`), `[k]` (default 20), `[seeds]`, `[rerank]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[source_ids]`, `[explain]` ([search](retrieval.md#search), [score parts](retrieval.md#score-parts)) |
 | `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]`, `[format]` (`json` or `mermaid`, default `json`) ([navigating](retrieval.md#navigating-the-graph)) |
 | `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]`, `[format]` (`json` or `mermaid`, default `json`) |
 | `graph_diff` | `since`, `[until]`, `[entity]`, `[timeline]`, `[limit]` (1 to 1000, default 50), `[cursor]` ([changes between known times](#changes-between-known-times)) |
-| `run_cypher` | `query`, `[params]` |
-| `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]` |
+| `run_cypher` | `query`, `[params]`, `[limit]` (1 to 10,000, default 50; [run_cypher](#run_cypher)) |
+| `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]`, `[full_result]` (default false; [result size](#result-size)) |
 | `maintenance_prune` | `[min_relevance]`, `[older_than]`, `[types]`, `[relation_types]`, `[orphaned]`, `[retired_before]`, `[include_certified]`, `[max_delete]`, `[dry_run]` |
 | `maintenance_dedupe_relations` | `[dry_run]` |
 | `maintenance_migrate_attributes` | `type`, `action` (`rename`, `drop`, or `default`), `[from_key]`, `[to_key]`, `[key]`, `[value]`, `[dry_run]` ([property migrations](maintenance.md#migrate_attributes)) |
@@ -736,6 +764,11 @@ the most data return a bounded result by default.
   thousands of tokens on a graph of a few thousand entities.
 - `graph_diff` returns one page of 50 changes by default, with `next_cursor`
   set while more follow. A null `limit` also gives a page of 50.
+- `run_cypher` returns the first 50 rows by default. `truncated` is true when the
+  query returned more; pass `limit` to get them.
+- `maintenance_decay` keeps the 50 lowest scores of `entities` and of
+  `relations`, lowest first, gives their full lengths in `counts`, and sets
+  `truncated` when a list was cut. `full_result: true` returns every score.
 - `insert_facts`, `insert_text`, `upsert_facts`, and `upsert_text` return ids
   and counts: `entities`, `relations`, `preferences`, `decisions`, and `merges`
   list the ids of their first 50 records, and `source_diff`'s `kept`, `added`,
@@ -765,7 +798,8 @@ record tools of entities, relations, preferences, and decisions, it describes
 every field of the result, and the error result, so a client can check
 `structuredContent` against it. A list, or a record that may be null, is in the
 `result` field. A field that can be null or empty is never required, since the
-reply leaves it out. The other tools list a plain object.
+reply leaves it out. The other tools list a plain object, and
+`run_cypher` also names `truncated`.
 
 ### Citations
 
@@ -774,7 +808,8 @@ reply leaves it out. The other tools list a plain object.
 server session the numbers continue: a second numbered `retrieve` starts after the
 last number the first returned, so every number names one record. Numbered
 `retrieve` calls a client sends in parallel run one at a time, so they still
-get distinct numbers.
+get distinct numbers. A record returned again gets a new number and its earlier
+numbers stay valid, but the server keeps one copy of it.
 `check_citations` checks an answer against all the evidence numbered
 `retrieve` calls returned in the session. Each client session, over stdio or
 [HTTP](#over-http), keeps its own. `use_namespace` and `configure()` clear it.
@@ -788,7 +823,7 @@ With no numbered evidence in the session, `check_citations` fails with
 | Annotation | Tools |
 |------------|-------|
 | `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `maintenance_duplicate_entities`, `draft_schema_from_tables`, `suggest_schema`, `retrieve`, `search`, `neighbors`, `find_path`, `code_impact`, `code_unused`, `code_endpoints`, `graph_diff`, `run_cypher` |
-| `destructiveHint` | Set on every other tool. True on `delete_*`, `forget_source`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, and `maintenance_migrate_attributes`, and on `insert_text`, `upsert_text`, `insert_facts`, and `upsert_facts` from the `write` profile up, where `replace_source` can retire facts. |
+| `destructiveHint` | Set on every other tool. True on `delete_*`, `forget_source`, `merge_entities`, `retype_entity`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, and `maintenance_migrate_attributes`, and on `insert_text`, `upsert_text`, `insert_facts`, and `upsert_facts` from the `write` profile up, where `replace_source` can retire facts. |
 | `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, `maintenance_migrate_attributes`, `upsert_facts`, `insert_facts`, `index_code`, `sync_folder`, `certify_relation`, `uncertify_relation`, and `use_namespace`. |
 | `openWorldHint` | False on every tool, because the tools read and write only the configured graph. A client such as Codex then runs a write that is not destructive without an approval prompt. True on `index_code` when the server [allows remote code](#indexing-code), because it can then fetch remote git URLs. |
 
@@ -868,6 +903,26 @@ absent `remove_properties` key.
 dry-run plan has no `deleted` block. `maintenance_duplicate_entities` never
 writes.
 
+### Inserting
+
+`insert_facts` and `insert_text` behave as [inserting](inserting.md) describes,
+and `upsert_facts` and `upsert_text` are aliases of them.
+
+- Ids are derived from content, so sending the same facts again converges on the
+  same graph. A text its source already holds, with the same `event_time` and
+  `metadata` and extracted with the same settings, is not extracted or written
+  again, but `force` or changed settings can extract different facts. Without
+  `source_id`, the id is `text:<digest of the text>`.
+- References are validated before any write. The batch is atomic on Neo4j and
+  Memgraph. HydraDB, Kuzu, and FalkorDB apply writes one by one, so a failure
+  partway can leave earlier writes in place; send the same facts again to finish.
+- `placeholders` reports each placeholder entity it stores as a
+  `placeholder_created` warning. Inserting an entity with that id later fills it in.
+- [Per-call overrides](#argument-rules) lists `resolver`, `contradiction`,
+  `schema`, and the limits of each profile. Under `core`, `contradiction` cannot be
+  `supersede` or `llm` above the server's, and `schema` cannot set a `max_count`
+  while the mode in effect retires relations.
+
 ### `run_cypher`
 
 `run_cypher` runs one read statement. It must begin with `MATCH`,
@@ -875,7 +930,11 @@ writes.
 
 A keyword guard, not a sandbox, rejects:
 
-- any write, schema, transaction, or admin clause, including `INSERT`;
+- any write, schema, transaction, or admin clause: `ALTER`, `ATTACH`, `BEGIN`,
+  `CALL`, `CHECKPOINT`, `COMMENT`, `COMMIT`, `COPY`, `CREATE`, `DELETE`, `DENY`,
+  `DETACH`, `DROP`, `EXPORT`, `FOREACH`, `GRANT`, `IMPORT`, `INSERT`, `INSTALL`,
+  `LOAD`, `MERGE`, `REMOVE`, `RENAME`, `REVOKE`, `ROLLBACK`, `SET`, `TERMINATE`,
+  `TRUNCATE`, `UNINSTALL`, and `USE`;
 - any `SHOW` statement, since `SHOW TRANSACTIONS`, `SHOW SETTINGS`, and the like
   return other clients' queries and parameters, users, and server settings;
 - a write keyword used as a bare alias or variable name (backtick-quote it);
@@ -884,7 +943,13 @@ A keyword guard, not a sandbox, rejects:
 - a comment or string that engines can end at different places: a block comment
   that ends in `**/`, a `//` comment that holds a line break character other than
   `\n` or `\r\n`, a quote right after a lone `s` or `@`, and a string, backtick
-  name, or block comment with no end. The error says what to change.
+  name, or block comment with no end.
+
+The error names what was refused and says what to change.
+
+It returns the first `limit` rows, 50 by default, and sets `truncated` when the
+query returned more. A query that returns over 10,000 rows still fails with
+[`cypher_run_limit`](errors.md#cypher_run_limit), so add a `LIMIT` or an aggregate.
 
 It is not scoped to the namespace, so filter on the `ns` property. A
 [pinned](#pinning-the-namespace) server does not serve it. Every `$name`
@@ -1035,7 +1100,9 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
   nothing when a subdirectory could not be read or when that name was last
   synced from another directory that still exists (a `folder_conflict` warning),
   so the tool is marked idempotent and not destructive, like
-  `index_code`: nothing is deleted and syncing a file again adds it back.
+  `index_code`: nothing is deleted and syncing a file again adds it back. A file
+  [moved or renamed](inserting.md#keeping-a-folder-in-sync) with its text
+  unchanged is `moved` instead, with its old source id in `moved_from`.
 
 ## Embedding
 
@@ -1044,11 +1111,12 @@ process can exit, and the next call reopens it.
 
 | Python (`selfgraph.mcp.server`) | TypeScript (`@hydradb/selfgraph/mcp`) |
 |---------------------------------|---------------------------------------|
-| `await configure(settings=None)`: sets the backend from `GraphSettings`, or the environment, and closes any open graph; its `read_only` decides the tools the next `build_server()` registers | `await configure(settings?)` |
+| `await configure(settings=None)`: sets the backend from a `GraphSettings` (`from selfgraph import GraphSettings`), or the environment, and closes any open graph; its `read_only` decides the tools the next `build_server()` registers | `await configure(settings?)` |
 | `build_server()`: returns the server | `await buildServer()` |
 | `run_stdio(settings=None, *, maintenance_every=None, maintenance_prune=None, level=None)`: configures and serves over stdio, with [background maintenance](#background-maintenance) when `maintenance_every` or `SELFGRAPH_MAINTENANCE_EVERY` is set. `level` (`debug`, `info`, `warning`, or `error`) prints the library's messages from that level on stderr; `None` reads `SELFGRAPH_LOG_LEVEL`. In TypeScript, use [`setLogger`](errors.md#warnings-and-logging) | `await runStdio(settings?, { maintenanceEvery?, maintenancePrune? })` |
 | `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None, token_file=None, allowed_hosts=None, access_log=False, maintenance_every=None, maintenance_prune=None, level=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `token_file`, else `SELFGRAPH_MCP_TOKEN`, else makes and prints one; `allowed_hosts=None` reads `SELFGRAPH_MCP_ALLOWED_HOSTS` | `await runHttp(settings?, { host?, port?, token?, tokenFile?, allowedHosts?, accessLog?, maintenanceEvery?, maintenancePrune? })`: resolves once listening to `{ url, close() }` |
 | `await close()` | `await close()` |
+| none | `servedTools(readOnly, tools?, pinned?)`: the tools a server with those settings registers, in `TOOLS` order; `tools` is a [tool profile](#tool-profiles), default `core` |
 | `TOOLS`: the tool functions | `TOOLS`, plus `callTool(tool, args, hinted?)`, which runs one tool without a server and resolves to `{ result, isError }`; pass the same `hinted` set across calls to send each code's hint once, as a server session does |
 
 Printing or logging a Python `GraphSettings` shows `llm_api_key` and the `auth` password as

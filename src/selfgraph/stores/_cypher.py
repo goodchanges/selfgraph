@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import re
 import sys
 import threading
 import time
@@ -162,10 +164,19 @@ def bolt_driver(uri: str, auth: object, *, store: str = "the store", **kwargs: o
     except ImportError as exc:  # pragma: no cover
         raise StoreError("the 'neo4j' Bolt driver is required; pip install neo4j", code="missing_package") from exc
     require_encoded_userinfo(uri)
-    scheme = split_scheme(uri)[0]
-    if scheme and scheme.lower() not in _BOLT_SCHEMES:
+    scheme, rest = split_scheme(uri)
+    if not scheme:
+        raise StoreError(
+            f"{mask_uri(uri)!r} has no scheme; add bolt://, as in bolt://host:port", code="invalid_setting", field="uri"
+        )
+    if scheme.lower() not in _BOLT_SCHEMES:
         raise StoreError(
             f"{mask_uri(uri)!r} is not a Bolt URI; use bolt://host:port", code="invalid_setting", field="uri"
+        )
+    port = re.search(r":([0-9]+)$", re.split(r"[/?#]", rest)[0].rpartition("@")[2])
+    if port and not 1 <= int(port[1]) <= 65535:
+        raise StoreError(
+            f"port {int(port[1])} in {mask_uri(uri)!r} is outside 1 to 65535", code="invalid_setting", field="uri"
         )
     logging.getLogger("neo4j.io").addFilter(_DECODE_ERROR_LOG_FILTER)
     kwargs.setdefault("connection_timeout", CONNECT_TIMEOUT)
@@ -191,6 +202,25 @@ def check_read_timeout(value: object) -> float | None:
         return None
     check_run_limits(value, 1, "read_")
     return float(value)  # type: ignore[arg-type]
+
+
+def check_busy_timeout(value: object) -> float:
+    """Check a store's busy_timeout: seconds to wait for a lock another process holds; 0 waits not at all.
+
+    @param value (object): the option value.
+    @return (float): the seconds.
+    """
+    try:
+        seconds = float(value) if isinstance(value, int | float) and not isinstance(value, bool) else math.nan
+    except OverflowError:
+        seconds = math.inf
+    if not 0 <= seconds < math.inf:
+        raise StoreError(
+            f"busy_timeout must be a non-negative number of seconds, got {value!r}",
+            code="invalid_setting",
+            field="busy_timeout",
+        )
+    return seconds
 
 
 async def within(work: Awaitable[_T], seconds: float | None, server: str, where: str = "") -> _T:
