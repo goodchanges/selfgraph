@@ -993,6 +993,50 @@ async def _live_sources(
     return out
 
 
+async def _relation_source_count(
+    runner: GraphPrimitives,
+    ns: str,
+    rel: Relation,
+    counts: dict[str, int] | None = None,
+    overrides: Mapping[str, dict] | None = None,
+) -> int:
+    """Use the planned count or the current relation's count, recounting a retired relation from its evidence.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param rel (Relation): the stored relation.
+    @param counts (dict[str, int] | None): planned counts, consumed once per id.
+    @param overrides (Mapping[str, dict] | None): pending source version rows keyed by id.
+    @return (int): the number of current sources.
+    """
+    if counts is not None and rel.id in counts:
+        return counts.pop(rel.id)
+    if rel.is_current:
+        return rel.source_count
+    evidence = await _nodes_where(runner, ns, L_EVIDENCE, "target_id", [rel.id])
+    live = await _live_sources(runner, ns, evidence, overrides)
+    return len(live.get(rel.id, ()))
+
+
+async def refresh_revived_counts(
+    runner: GraphPrimitives, ns: str, before: dict | None, relations: list[Relation]
+) -> None:
+    """Copy the stored counts into the insert result when a replaced version was saved again.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param before (dict | None): the source version before this insert.
+    @param relations (list[Relation]): the relations returned by this insert.
+    @return (None): nothing.
+    """
+    if not before or not before.get("replaced_by"):
+        return
+    for rel in relations:
+        current = await get_relation_current(runner, ns, rel.id)
+        if current is not None and current.revision == rel.revision:
+            rel.source_count = current.source_count
+
+
 async def _write_source_counts(runner: GraphPrimitives, ns: str, counts: Mapping[str, int]) -> None:
     """Store each entity's and current relation's source count where it differs from the stored one.
 
@@ -5564,6 +5608,7 @@ async def resettle_endpoints(
     kept: bool = False,
     back: Iterable[dict] = (),
     deleting: str | None = None,
+    overrides: Mapping[str, dict] | None = None,
 ) -> int:
     """Settle again each max_count endpoint a deleted or moved relation sat at, as supersede would settle it now.
 
@@ -5586,6 +5631,7 @@ async def resettle_endpoints(
     @param kept (bool): the moved relations were retired, not deleted.
     @param back (Iterable[dict]): the newest edge rows of other retired relations to bring back as well.
     @param deleting (str | None): on deletion, the erased source id or empty string. None for moves and retirements.
+    @param overrides (Mapping[str, dict] | None): pending source version rows keyed by id.
     @return (int): how many relations came back.
     """
     caps = caps or {}
@@ -5668,9 +5714,11 @@ async def resettle_endpoints(
             explicit_ends[rel.id] = explicit
         if rel.id in ended:
             continue
+        sources = await _relation_source_count(runner, ns, rel, overrides=overrides)
         if in_place:
             props = {
                 **edge["props"],
+                "source_count": sources,
                 "is_current": True,
                 "invalidated_at": None,
                 "invalidated_by": None,
@@ -5685,7 +5733,7 @@ async def resettle_endpoints(
                 event_time=start,
                 created_at=at,
                 is_current=True,
-                source_count=rel.source_count,
+                source_count=sources,
             )
         if explicit is not None:
             props.update(
@@ -5733,6 +5781,7 @@ async def restore_stated(
     written: list[Relation],
     caps: Mapping[str, RelationCap] | None,
     at: datetime,
+    overrides: Mapping[str, dict] | None = None,
 ) -> list[Relation]:
     """Settle again the endpoints of relations a source version retired, restoring what it or another source states.
 
@@ -5743,6 +5792,7 @@ async def restore_stated(
     @param written (list[Relation]): the relations the insert wrote from the source version, in input order.
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
     @param at (datetime): the write's timestamp, the created_at of each restored revision.
+    @param overrides (Mapping[str, dict] | None): pending source version rows keyed by id.
     @return (list[Relation]): the written relations, each read again when it came back.
     """
     stated = {r.id for r in written if r.invalidated_known_at == at or _reasserts(r, aware(r.event_time or at))}
@@ -5750,7 +5800,7 @@ async def restore_stated(
     async def allowed(ids: list[str]) -> set[str]:
         return stated | await _stated_elsewhere(runner, ns, source_id, ids)
 
-    if not await _resettle_retired(runner, ns, retired, caps, at, allowed, {r.id for r in written}):
+    if not await _resettle_retired(runner, ns, retired, caps, at, allowed, {r.id for r in written}, overrides):
         return written
     return [await _newest_relation(runner, ns, rel.id) for rel in written]
 
@@ -5763,6 +5813,7 @@ async def _resettle_retired(
     at: datetime,
     only: Callable[[list[str]], Awaitable[Collection[str]]],
     keep: Collection[str] = (),
+    overrides: Mapping[str, dict] | None = None,
 ) -> int:
     """Settle again the max_count endpoints of some retired relations, read by id (see resettle_endpoints), and bring
     back what they had retired outside those endpoints, as the LLM judge does.
@@ -5775,6 +5826,7 @@ async def _resettle_retired(
     @param only (Callable[[list[str]], Awaitable[Collection[str]]]): given the ids that would come back, reads those
         that may.
     @param keep (Collection[str]): the ids only turns away that a source still states.
+    @param overrides (Mapping[str, dict] | None): pending source version rows keyed by id.
     @return (int): how many relations came back.
     """
     if caps is None:
@@ -5783,7 +5835,9 @@ async def _resettle_retired(
     for eid in sorted({e["from_id"] for e in edges}):
         await runner.lock_node(ns, L_ENTITY, eid)
     back = await _freed_by(runner, ns, edges, only)
-    return await resettle_endpoints(runner, ns, edges, caps, at, only=only, keep=keep, kept=True, back=back)
+    return await resettle_endpoints(
+        runner, ns, edges, caps, at, only=only, keep=keep, kept=True, back=back, overrides=overrides
+    )
 
 
 async def _freed_by(
@@ -6092,7 +6146,7 @@ async def upsert_relations(
             returns = named is None and rid in returned and not prev.is_current
             event_time = _inherited_start(prev, contradiction, returns, created_at) if named is None else named
             effective = aware(event_time or created_at)
-            sources = counts.pop(rid, prev.source_count)
+            sources = await _relation_source_count(runner, ns, prev, counts)
             merged_properties = _merge_props(prev.properties, rel.properties)
             reassert = _reasserts(prev, effective)
             unchanged = _json_equal(prev.properties, merged_properties) and to_iso(prev.event_time) == to_iso(
@@ -6287,7 +6341,7 @@ async def create_relation(
         event_time=event_time,
         created_at=created_at,
         is_current=True,
-        source_count=counts.get(rid, prior.source_count if prior else 0),
+        source_count=counts.get(rid, 0) if prior is None else await _relation_source_count(runner, ns, prior, counts),
     )
     tracker, existing = await _contradiction_check(runner, ns, contradiction, caps, [(rtype, from_entity, to_entity)])
     retires = []
@@ -8959,7 +9013,9 @@ async def remove_source(
     retired, warnings, marks = await _supersede_source(
         runner, ns, source_id, None, current[-1], stale, at, known, erased=erased
     )
-    await _resettle_retired(runner, ns, retired, caps, known, partial(_stated_elsewhere, runner, ns, source_id))
+    await _resettle_retired(
+        runner, ns, retired, caps, known, partial(_stated_elsewhere, runner, ns, source_id), overrides=dict(marks)
+    )
     if values:
         await drop_withdrawn_aliases(runner, ns, stale, known, marks)
         warnings += (await withdraw_values(runner, ns, source_id, marks, known))[1]

@@ -5669,9 +5669,13 @@ async def write(graph):
                     ],
                 },
             )
+        count_graph = (
+            restating if schema else SelfGraph(store=graph.store, namespace=f"{graph.namespace}_restate_count")
+        )
         out["restated_source_supersede"][name] = {
             "written": [[r.id, r.revision, r.is_current] for r in last.relations],
             "current": [r.id for r in (await restating.relations.list()).items],
+            "counts": await restored_counts(count_graph, schema is not None),
         }
     restored_src = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_restore_src", extraction="regex")
     berlin, paris = "Ann works at Acme in Berlin.", "Ann works at Acme in Paris."
@@ -8531,6 +8535,41 @@ async def entity_lookup(graph):
             ],
         }
     )
+
+
+async def restored_counts(graph, capped):
+    """Compare the returned count, stored count and live evidence after restating a job.
+
+    @param graph (SelfGraph): the graph in the source replacement case.
+    @param capped (bool): whether a rival can displace the job.
+    @return (list): the two counts and distinct current sources.
+    """
+
+    async def state(source, text, company="Initech", replace=True):
+        job = {"from_entity": "person:bob", "type": "WORKS_AT", "to_entity": f"company:{company.lower()}"}
+        if capped and company == "Initech":
+            job["event_time"] = "2024-06-01"
+        facts = {
+            "entities": [{"type": "Person", "name": "Bob"}, {"type": "Company", "name": company}],
+            "relations": [job],
+        }
+        result = await graph.insert.text(text, source_id=source, facts=facts, replace_source=replace)
+        return result.relations[0]
+
+    if capped:
+        await state("z", "Bob joins Initech.")
+        await state("z", "Bob joins Umbrella.", "Umbrella")
+        await state("y", "Bob at Initech.")
+        written = await state("z", "Bob joins Initech.")
+    else:
+        await state("x", "Bob joins Initech.", replace=False)
+        first = await state("y", "Bob at Initech.", replace=False)
+        await graph.relations.end(first.id)
+        await graph.sources.retire("x")
+        written = await state("y", "Bob rejoins Initech.")
+    stored = await graph.relations.get(written.id)
+    evidence = (await graph.relations.evidence(written.id)).items
+    return [written.source_count, stored.source_count, sorted({e.source_id for e in evidence if e.is_current})]
 
 
 async def restated_source(graph):

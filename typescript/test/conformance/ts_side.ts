@@ -6888,6 +6888,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     restatedSupersede[name] = {
       written: last!.relations.map((r) => [r.id, r.revision, r.is_current]),
       current: (await restating.relations.list()).items.map((r) => r.id),
+      counts: await restoredCounts(graph, restating, Boolean(schema)),
     };
   }
   out.restated_source_supersede = restatedSupersede;
@@ -8929,6 +8930,52 @@ async function diagrams(graph: SelfGraph): Promise<string[][]> {
   const path = await g.findPath("thing:bob", astral);
   path.start.name += String.fromCodePoint(10, 13, 0x2028);
   return [near, path, lost].map((r) => [neighborsMermaid(r), neighborsDot(r)]);
+}
+
+/**
+ * Compare the returned count, stored count and live evidence after restating a job.
+ *
+ * @param root (SelfGraph): the parent graph for the uncapped case.
+ * @param restating (SelfGraph): the graph in the source replacement case.
+ * @param capped (boolean): whether a rival can displace the job.
+ * @return (Promise<unknown[]>): the two counts and distinct current sources.
+ */
+async function restoredCounts(root: SelfGraph, restating: SelfGraph, capped: boolean): Promise<unknown[]> {
+  const graph = capped ? restating : new SelfGraph(root.store, { namespace: `${root.namespace}_restate_count` });
+  const state = async (source_id: string, text: string, company = "Initech", replace_source = true) => {
+    const job = {
+      from_entity: "person:bob",
+      type: "WORKS_AT",
+      to_entity: `company:${company.toLowerCase()}`,
+      event_time: capped && company === "Initech" ? "2024-06-01" : null,
+    };
+    const facts = {
+      entities: [
+        { type: "Person", name: "Bob" },
+        { type: "Company", name: company },
+      ],
+      relations: [job],
+    };
+    const result = await graph.insert.text(text, { source_id, facts, replace_source });
+    return result.relations[0]!;
+  };
+  let written = null;
+  if (capped) {
+    await state("z", "Bob joins Initech.");
+    await state("z", "Bob joins Umbrella.", "Umbrella");
+    await state("y", "Bob at Initech.");
+    written = await state("z", "Bob joins Initech.");
+  } else {
+    await state("x", "Bob joins Initech.", "Initech", false);
+    const first = await state("y", "Bob at Initech.", "Initech", false);
+    await graph.relations.end(first.id);
+    await graph.sources.retire("x");
+    written = await state("y", "Bob rejoins Initech.");
+  }
+  const stored = await graph.relations.get(written.id);
+  const evidence = (await graph.relations.evidence(written.id)).items;
+  const live = new Set(evidence.filter((e) => e.is_current).map((e) => e.source_id));
+  return [written.source_count, stored!.source_count, [...live].sort()];
 }
 
 /**

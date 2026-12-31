@@ -32,6 +32,72 @@ WORKS = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:
 ADVISES = {"from_entity": "person:ann", "type": "ADVISES", "to_entity": "company:globex"}
 
 
+@pytest.mark.parametrize(
+    "case, city, expected",
+    [
+        ("restated", "Oslo", {"y"}),
+        ("created", "Oslo", {"y"}),
+        ("revived", "Oslo", {"y", "z"}),
+        ("retired", "Paris", {"x"}),
+        ("returned", "Rome", {"x", "y"}),
+    ],
+)
+def test_restored_relation_counts_current_sources(case, city, expected):
+    schema = {
+        "entities": [{"name": "Team"}, {"name": "City"}],
+        "relations": [{"type": "BASED_IN", "from": {"types": ["Team"], "max_count": 1}}],
+    }
+    g = fresh_graph(schema=schema, contradiction="supersede") if case in ("revived", "retired") else fresh_graph()
+
+    def state(source, text, *cities, dated=None, replace=True):
+        facts = {
+            "entities": [{"type": "Team", "name": "Core"}, *({"type": "City", "name": c} for c in cities)],
+            "relations": [
+                {
+                    "from_entity": "team:core",
+                    "type": "BASED_IN",
+                    "to_entity": f"city:{c.lower()}",
+                    "event_time": "2024-06-01" if c == dated else None,
+                }
+                for c in cities
+            ],
+        }
+        return run(g.insert.text(text, source_id=source, facts=facts, replace_source=replace))
+
+    target = f"city:{city.lower()}"
+    rid = relation_id("team:core", "BASED_IN", target)
+    if case in ("restated", "created"):
+        state("x", "Core is in Oslo.", "Oslo", replace=False)
+        state("y", "Core sits in Oslo.", "Oslo", replace=False)
+        run(g.relations.end(rid))
+        run(g.sources.retire("x"))
+        if case == "created":
+            written = run(g.relations.create("team:core", "BASED_IN", target, evidence=[{"source_id": "y"}]))
+        else:
+            written = state("y", "Core is back in Oslo.", "Oslo").relations[0]
+    elif case == "revived":
+        state("z", "Core is in Oslo.", "Oslo", dated="Oslo")
+        state("z", "Core is in Rome.", "Rome")
+        state("y", "Core sits in Oslo.", "Oslo", dated="Oslo")
+        written = state("z", "Core is in Oslo.", "Oslo", dated="Oslo").relations[0]
+    elif case == "retired":
+        state("y", "Core is in Rome and Paris.", "Rome", "Paris", dated="Paris")
+        state("x", "Core is in Paris.", "Paris", dated="Paris")
+        run(g.sources.retire("y"))
+        written = None
+    else:
+        state("x", "Core is in Rome.", "Rome")
+        state("y", "Core is in Rome and Paris.", "Rome", "Paris")
+        state("x", "Core is in Paris and Oslo.", "Paris", "Oslo")
+        written = state("x", "Core is in Rome.", "Rome").relations[0]
+    live = {e.source_id for e in run(g.relations.evidence(rid)).items if e.is_current}
+    assert live == expected
+    current = run(g.relations.get(rid))
+    assert current.is_current and current.source_count == len(live)
+    if written is not None:
+        assert written.id == rid and written.is_current and written.source_count == current.source_count
+
+
 def test_sources_list_get_and_retire_what_one_source_wrote():
     g = fresh_graph("sources")
     first = run(g.insert.facts({"entities": PEOPLE, "relations": [WORKS, ADVISES]}, source_id="crm"))
